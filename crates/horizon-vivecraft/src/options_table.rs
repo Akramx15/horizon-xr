@@ -150,6 +150,15 @@ pub const OPTS: &[OptInfo] = &[
         lang: "horizon.vr.questBindMenu",
     },
     OptInfo {
+        key: "questBindTeleport",
+        name: "QUESTBINDTELEPORT",
+        decimals: -2,
+        on: "options.on",
+        off: "options.off",
+        class: "questbinding",
+        lang: "horizon.vr.questBindTeleport",
+    },
+    OptInfo {
         key: "questMoveStick",
         name: "QUESTMOVESTICK",
         decimals: -2,

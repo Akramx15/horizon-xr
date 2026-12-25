@@ -1528,8 +1528,9 @@ impl Game<'_> {
             .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.05));
         self.pad.menu.last_poll = Some(now);
         self.key_focus_frame();
-        let in_menu =
-            self.pad_in_menu() && (self.settings.controller.enabled || self.pad.menu.keyboard);
+        let in_menu = self.pad_in_menu()
+            && !horizon_client::headset::screen_policy().allow_locomotion
+            && (self.settings.controller.enabled || self.pad.menu.keyboard);
         if !in_menu {
             let menu = &mut self.pad.menu;
             menu.keyboard = false;

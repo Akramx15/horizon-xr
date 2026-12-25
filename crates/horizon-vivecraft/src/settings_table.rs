@@ -175,6 +175,12 @@ pub const DEFS: &[Def] = &[
         range: None,
     },
     Def {
+        key: "questBindTeleport",
+        kind: Kind::Enum(QUEST_BUTTON),
+        default: "NONE",
+        range: None,
+    },
+    Def {
         key: "questMoveStick",
         kind: Kind::Enum(QUEST_STICK),
         default: "OFF",

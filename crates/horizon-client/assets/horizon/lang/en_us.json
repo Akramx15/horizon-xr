@@ -2755,6 +2755,7 @@
   "horizon.vr.questBindMainHotbar": "Main hotbar wheel",
   "horizon.vr.questBindOffHotbar": "Off-hand hotbar wheel",
   "horizon.vr.questBindMenu": "Game menu",
+  "horizon.vr.questBindTeleport": "Teleport",
   "horizon.vr.questMoveStick": "Movement stick",
   "horizon.vr.questTurnStick": "Turning stick",
   "vivecraft.options.questbinding.none": "Unbound",

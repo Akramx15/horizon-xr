@@ -221,14 +221,18 @@ impl Game<'_> {
             .remote
             .as_ref()
             .is_some_and(|r| r.level_load.is_active());
-        let playing = self.screen == Screen::Playing && !loading && !self.dialog_open();
+        let vr_walk = horizon_client::headset::active()
+            && horizon_client::headset::screen_policy().allow_locomotion
+            && matches!(self.screen, Screen::Inventory | Screen::Creative);
+        let playing = (self.screen == Screen::Playing || vr_walk) && !loading && !self.dialog_open();
+        let keys_playing = self.screen == Screen::Playing && !loading && !self.dialog_open();
         let external_server = self.input_is_external_multiplayer();
         let (stick, bypass_square_movement) = if playing {
             self.input_move_for_tick(external_server)
         } else {
             (None, false)
         };
-        let held = |action| playing && self.keys.held(action);
+        let held = |action| keys_playing && self.keys.held(action);
         let mut keys = Keys {
             forward: held(Action::Forward),
             backward: held(Action::Back),

@@ -283,6 +283,7 @@ pub fn entries(page: PageId, s: &VrSettings, server_limited_teleport: bool) -> V
             Opt("questBindMainHotbar"),
             Opt("questBindOffHotbar"),
             Opt("questBindMenu"),
+            Opt("questBindTeleport"),
             Opt("questMoveStick"),
             Opt("questTurnStick"),
         ],

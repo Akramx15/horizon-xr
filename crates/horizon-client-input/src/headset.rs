@@ -10,6 +10,7 @@ use crate::gamepad::PadState;
 use glam::{Quat, Vec3};
 use std::sync::Mutex;
 
+pub use horizon_hooks::vr::{VrHand, VrPanelOverride, VrScreenPolicy};
 pub use horizon_vivecraft::modes::{FreeMove, HudLock, PointerElement};
 pub use horizon_vivecraft::settings::VrSettings;
 use std::sync::Arc;
@@ -190,6 +191,12 @@ struct State {
     pointer_off: bool,
     /// Movement is by teleporting: the move stick aims the arc and does not walk.
     stick_teleports: bool,
+    /// A dedicated button (`questBindTeleport`) triggers teleport alongside free movement.
+    dedicated_teleport: bool,
+    /// Hook-driven panel placement override (e.g. wrist-attached inventory).
+    panel_override: Option<horizon_hooks::vr::VrPanelOverride>,
+    /// Hook-driven panel & locomotion policy while a VR hook owns the open screen.
+    screen_policy: horizon_hooks::vr::VrScreenPolicy,
     /// The move stick as the controller gave it (the pad has it zeroed while teleporting).
     move_stick: [f32; 2],
     /// Where the next menu panel opens (play space, from the rest point):
@@ -277,6 +284,16 @@ static STATE: Mutex<State> = Mutex::new(State {
     off_use: false,
     pointer_off: false,
     stick_teleports: false,
+    dedicated_teleport: false,
+    panel_override: None,
+    screen_policy: horizon_hooks::vr::VrScreenPolicy {
+        wrist_attached: false,
+        allow_locomotion: false,
+        suppress_handles: false,
+        suppress_backdrop: false,
+        suppress_off_panel_close: false,
+        force_pointer_hand: None,
+    },
     move_stick: [0.0; 2],
     triggers_captured: [false; 2],
     two_handed: false,
@@ -580,6 +597,33 @@ pub fn set_stick_teleports(on: bool) {
 }
 pub fn stick_teleports() -> bool {
     with(|s| s.stick_teleports)
+}
+/// Dedicated button teleport (`questBindTeleport`) is bound: free-move stick stays active.
+pub fn set_dedicated_teleport(on: bool) {
+    with(|s| s.dedicated_teleport = on);
+}
+pub fn dedicated_teleport() -> bool {
+    with(|s| s.active && s.dedicated_teleport)
+}
+/// Per-frame panel pose override supplied by a registered `horizon_hooks::vr::VrHook`.
+pub fn set_panel_override(ov: Option<horizon_hooks::vr::VrPanelOverride>) {
+    with(|s| s.panel_override = ov);
+}
+pub fn panel_override() -> Option<horizon_hooks::vr::VrPanelOverride> {
+    with(|s| s.panel_override.filter(|_| s.active))
+}
+/// Per-frame screen/locomotion policy supplied by a registered `horizon_hooks::vr::VrHook`.
+pub fn set_screen_policy(policy: horizon_hooks::vr::VrScreenPolicy) {
+    with(|s| s.screen_policy = policy);
+}
+pub fn screen_policy() -> horizon_hooks::vr::VrScreenPolicy {
+    with(|s| {
+        if s.active {
+            s.screen_policy
+        } else {
+            horizon_hooks::vr::VrScreenPolicy::default()
+        }
+    })
 }
 /// The move stick as the controller gave it.
 pub fn set_move_stick(stick: [f32; 2]) {

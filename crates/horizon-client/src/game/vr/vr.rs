@@ -65,8 +65,10 @@ pub(super) struct VrRuntime {
     quick_swap: QuickSwap,
     pub(super) swing: SwingTracker,
     teleport: TeleportTracker,
-    /// The teleport binding (the off trigger) is held and teleporting is on.
+    /// The teleport binding is held and teleporting is on.
     teleport_binding: bool,
+    /// Set by a registered `horizon_hooks::vr::VrHook` (`questBindTeleport`, default `X`).
+    pub(super) force_teleport_aim: bool,
     eating: EatingTracker,
     scope: TelescopeTracker,
     swim: SwimTracker,
@@ -112,6 +114,7 @@ impl Default for VrRuntime {
             swing: SwingTracker::default(),
             teleport: TeleportTracker::default(),
             teleport_binding: false,
+            force_teleport_aim: false,
             eating: EatingTracker::default(),
             scope: TelescopeTracker::default(),
             swim: SwimTracker::default(),
@@ -176,6 +179,7 @@ impl VrRuntime {
         }
         self.backpack_until = None;
         self.teleport_binding = false;
+        self.force_teleport_aim = false;
         self.teleport.inactive();
         self.jump_until = None;
         self.jumped = false;
@@ -248,7 +252,9 @@ impl Game<'_> {
     pub(super) fn vr_free_move_stick(&self, pushed: [f32; 2]) -> Option<[f32; 2]> {
         let settings = headset::settings();
         let player = self.player.as_ref()?;
-        if !headset::active() || settings.seated() || self.screen != super::Screen::Playing {
+        let vr_walk = matches!(self.screen, super::Screen::Inventory | super::Screen::Creative)
+            && headset::screen_policy().allow_locomotion;
+        if !headset::active() || settings.seated() || (self.screen != super::Screen::Playing && !vr_walk) {
             return None;
         }
         let run = self.pad.headset.vr.run;
@@ -375,8 +381,21 @@ impl Game<'_> {
             vr.player
                 .teleport_enabled(&settings, no_teleport_client, direct)
         });
-        vr.teleport_binding = playing && teleport_on && stick_forward > 0.5;
-        headset::set_stick_teleports(playing && teleport_on);
+        let dedicated_tp =
+            horizon_client_input::vr_bindings::hand(&settings, "questBindTeleport").is_some();
+        let tp_button = dedicated_tp
+            && horizon_client_input::vr_bindings::held(
+                &settings,
+                "questBindTeleport",
+                headset::hand_buttons(),
+                false,
+            );
+        headset::set_dedicated_teleport(dedicated_tp);
+        let force_tp = vr.force_teleport_aim;
+        vr.teleport_binding = playing
+            && ((dedicated_tp && (tp_button || force_tp))
+                || (!dedicated_tp && teleport_on && stick_forward > 0.5));
+        headset::set_stick_teleports(playing && !dedicated_tp && teleport_on);
         let mut pad = PadState::default();
         if playing && (!visor || calibrated) {
             vr.sneak

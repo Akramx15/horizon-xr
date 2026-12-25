@@ -1,0 +1,124 @@
+name: quest-ve-apk
+
+on:
+  push:
+    branches:
+      - ve-vr-hooks
+  workflow_dispatch:
+    inputs:
+      package_id:
+        description: "Android package id for side-by-side Quest install"
+        required: false
+        default: "dev.horizon.quest.ve"
+
+permissions:
+  contents: read
+
+jobs:
+  build-quest-ve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PACKAGE: ${{ inputs.package_id || 'dev.horizon.quest.ve' }}
+      PROFILE: quest
+      OUT: ${{ github.workspace }}/target/quest
+      PREBUILT_APK_URL: https://github.com/ytpk/horizon-xr/releases/download/v0.1.0.13/horizon-quest-0.1.0-df777fe.apk
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /usr/local/lib/node_modules || true
+          df -h
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Print Rust version
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: true
+
+      - name: Install patchelf
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf unzip zip curl
+
+      - name: Ensure Android SDK tools and NDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          SDKMANAGER=$(command -v sdkmanager || echo "$SDK/cmdline-tools/latest/bin/sdkmanager")
+          if [ ! -d "$SDK/build-tools/35.0.0" ]; then
+            yes | "$SDKMANAGER" "build-tools;35.0.0" >/dev/null
+          fi
+          if [ ! -f "$SDK/platforms/android-34/android.jar" ]; then
+            yes | "$SDKMANAGER" "platforms;android-34" >/dev/null
+          fi
+          if [ ! -d "$SDK/ndk" ] || [ -z "$(ls -A "$SDK/ndk" 2>/dev/null)" ]; then
+            yes | "$SDKMANAGER" "ndk;27.2.12479018" >/dev/null
+          fi
+          NDK_HOME=$(ls -d "$SDK"/ndk/* | sort -V | tail -n 1)
+          echo "ANDROID_NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
+          echo "BUILD_TOOLS=$SDK/build-tools/35.0.0" >> "$GITHUB_ENV"
+          echo "PLATFORM_JAR=$SDK/platforms/android-34/android.jar" >> "$GITHUB_ENV"
+          ls -la "$NDK_HOME" "$SDK/build-tools/35.0.0"
+
+      - name: Run unit tests (hooks, visor-essentials-rs, input, vivecraft)
+        run: |
+          cargo test --locked -p horizon-hooks -p visor-essentials-rs -p horizon-client-input -p horizon-vivecraft
+
+      - name: Fetch prebuilt JRE and exporter bundle from v0.1.0.13
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT/assets" "$OUT/cache"
+          curl -fsSL -o "$OUT/cache/base-v0.1.0.13.apk" "$PREBUILT_APK_URL"
+          unzip -p "$OUT/cache/base-v0.1.0.13.apk" assets/horizon-jre.zip > "$OUT/assets/horizon-jre.zip"
+          unzip -p "$OUT/cache/base-v0.1.0.13.apk" assets/horizon-bundle.zip > "$OUT/assets/horizon-bundle.zip"
+          rm -f "$OUT/cache/base-v0.1.0.13.apk"
+          ls -lh "$OUT/assets/"
+
+      - name: Build and package Quest APK
+        run: |
+          set -euo pipefail
+          bash packaging/quest/build_apk.sh
+
+      - name: Verify APK alignment, signature, and contents
+        run: |
+          set -euo pipefail
+          APK="$OUT/horizon-quest.apk"
+          test -s "$APK"
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$APK"
+          unzip -l "$APK" | tee "$OUT/apk-contents.txt"
+          for entry in \
+            lib/arm64-v8a/libhorizon_quest.so \
+            lib/arm64-v8a/libhorizon_jvm.so \
+            lib/arm64-v8a/libopenxr_loader.so \
+            assets/horizon-jre.zip \
+            assets/horizon-bundle.zip; do
+            grep -q "$entry" "$OUT/apk-contents.txt"
+          done
+          cp "$APK" "$OUT/horizon-quest-ve.apk"
+          (cd "$OUT" && sha256sum horizon-quest-ve.apk > horizon-quest-ve.apk.sha256)
+          cat "$OUT/horizon-quest-ve.apk.sha256"
+          ls -lh "$OUT/horizon-quest-ve.apk"
+
+      - name: Upload Quest VE APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-quest-ve-apk
+          path: |
+            target/quest/horizon-quest-ve.apk
+            target/quest/horizon-quest-ve.apk.sha256
+            target/quest/apk-contents.txt
+          retention-days: 14

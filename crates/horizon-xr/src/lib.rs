@@ -1021,8 +1021,8 @@ fn closes_the_app(event: &xr::Event<'_>) -> bool {
 /// or the off hand's direction (`VrPlayer::free_move_stick`); turned here as well, the player
 /// drifted by the angle between the main hand and that direction. In Visor's teleport mode the
 /// stick aims the arc (the game reads `input::move_stick`) and does not walk.
-fn walk_stick(stick: [f32; 2], menu: bool, teleports: bool) -> [f32; 2] {
-    if teleports && !menu { [0.0; 2] } else { stick }
+fn walk_stick(stick: [f32; 2], lock_move: bool, teleports: bool) -> [f32; 2] {
+    if teleports && !lock_move { [0.0; 2] } else { stick }
 }
 
 /// How far the comfort vignette closes in (`fovReduction`; 0 open, 1 whole) while the stick
@@ -1324,9 +1324,25 @@ impl Session {
                 self.panel = Some(tv);
             }
         }
+        // VR hook panel override (e.g. wrist-attached inventory): updates every frame.
+        let panel_override = if menu && !title {
+            input::panel_override()
+        } else {
+            None
+        };
+        if let Some(ov) = panel_override {
+            let q = Quat::from_xyzw(ov.rot[0], ov.rot[1], ov.rot[2], ov.rot[3]);
+            let rot = if q.length_squared() > 1e-8 {
+                q.normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            self.panel = Some(Panel::fixed(Vec3::from_array(ov.centre), rot, ov.width));
+        }
         // The panel opens ahead of the head, focused or not (the loading screen
         // shows before the system hands over the input).
         if menu
+            && panel_override.is_none()
             && self.panel.is_none()
             && let Some((orientation, position)) = head_pose
         {
@@ -1463,18 +1479,24 @@ impl Session {
         } else {
             main
         };
+        let policy = input::screen_policy();
+        let lock_move = menu && !policy.allow_locomotion;
         // Menus keep the fixed layout, so an accidental unbind can always be repaired.
-        let (move_stick, turn_stick) = if menu {
+        let (move_stick, turn_stick) = if lock_move {
             (sticks[off], sticks[main])
         } else {
             (sticks[move_hand], sticks[turn_hand])
         };
         input::set_move_stick(move_stick);
         let mut pad = PadState {
-            left: walk_stick(move_stick, menu, input::stick_teleports()),
+            left: walk_stick(
+                move_stick,
+                lock_move,
+                input::stick_teleports() && !input::dedicated_teleport(),
+            ),
             // The view follows the head and the aim the hand: the stick only turns
             // the body (`snap_turn`), except in menus where it scrolls.
-            right: if menu { turn_stick } else { [0.0; 2] },
+            right: if lock_move { turn_stick } else { [0.0; 2] },
             ..Default::default()
         };
         // The Quest bindings (`questBind*`) read these buttons, by default in Visor's Touch
@@ -1559,7 +1581,7 @@ impl Session {
         let on_pad = horizon_client_input::vr_bindings::pad_button;
         for (held, button) in [
             // B jumps in play (`GameActionJump`); the room's own jump joins through the trackers.
-            (!menu && held("questBindJump"), on_pad("key.jump")),
+            (!lock_move && held("questBindJump"), on_pad("key.jump")),
             (!menu && held("questBindInventory"), on_pad("key.inventory")),
             (!menu && held("questBindDrop"), on_pad("key.drop")),
             (!menu && held("questBindSwap"), on_pad("key.swapOffhand")),
@@ -1573,13 +1595,13 @@ impl Session {
                 Some(Button::RightBumper),
             ),
             (
-                !menu
+                !lock_move
                     && (held("questBindSprint")
                         || (settings.bool("autoSprint")
                             && tilt > settings.float("autoSprintThreshold"))),
                 on_pad("key.sprint"),
             ),
-            (!menu && held("questBindSneak"), on_pad("key.sneak")),
+            (!lock_move && held("questBindSneak"), on_pad("key.sneak")),
         ] {
             if let Some(button) = button {
                 pad.set(button, held);
@@ -1593,7 +1615,7 @@ impl Session {
         let x = turn_stick[0];
         // Vivecraft's turning: a flick turns the world by the increment, or it turns smoothly.
         let increment = settings.float("vrWorldRotationIncrement");
-        let turned = if menu {
+        let turned = if lock_move {
             self.turning = Turning::default();
             0.0
         } else {
@@ -1612,7 +1634,7 @@ impl Session {
                 self.turn_flash = 0.25;
             }
         }
-        let turning = if menu || increment != 0.0 {
+        let turning = if lock_move || increment != 0.0 {
             0.0
         } else {
             x.abs()
@@ -1620,7 +1642,7 @@ impl Session {
         self.turn_flash = (self.turn_flash - dt).max(0.0);
         let wanted = comfort_vignette(
             &settings,
-            if menu { [0.0; 2] } else { pad.left },
+            if lock_move { [0.0; 2] } else { pad.left },
             if self.turn_flash > 0.0 { 1.0 } else { turning },
         );
         // Visor's in-block vignette: the view darkens as the eyes near a solid block.
@@ -1648,7 +1670,7 @@ impl Session {
             // The handles under a screen: a trigger down on one holds it (`VROverlayGameScreen`).
             let mut holding = false;
             self.handles_at = None;
-            if !title && let Some(panel) = self.panel.as_mut() {
+            if !title && !policy.suppress_handles && let Some(panel) = self.panel.as_mut() {
                 let up = self.grab.update(
                     panel,
                     controls.aim,
@@ -1678,7 +1700,10 @@ impl Session {
                     .zip(controls.aim[hand])
                     .and_then(|(panel, (origin, q))| panel.hit_along(origin, q * Vec3::NEG_Z))
             };
-            if triggers[1] && !self.cursor_triggers[1] && !triggers[0] && hits(off).is_some() {
+            if let Some(forced) = policy.force_pointer_hand {
+                self.cursor_off = forced == input::VrHand::Off;
+            } else if triggers[1] && !self.cursor_triggers[1] && !triggers[0] && hits(off).is_some()
+            {
                 self.cursor_off = true;
             } else if triggers[0]
                 && !self.cursor_triggers[0]
