@@ -210,4 +210,73 @@ mod tests {
         tp.on_vr_frame(&inp, &mut out);
         assert!(!out.force_teleport_aim);
     }
+
+    #[test]
+    fn head_facing_allows_both_flat_palm_up_and_angled_wrist_and_rejects_looking_away() {
+        let make_frame = |time_ms: u64, head_rot: Quat, off_pos: Vec3, off_rot: Quat| VrFrameInput {
+            time_ms,
+            world_scale: 1.0,
+            left_handed: false,
+            head: VrPose {
+                pos: [0.0, 1.60, 0.0],
+                rot: head_rot.to_array(),
+            },
+            aim: [
+                Some(VrPose {
+                    pos: [0.25, 1.20, -0.35],
+                    rot: Quat::IDENTITY.to_array(),
+                }),
+                Some(VrPose {
+                    pos: off_pos.to_array(),
+                    rot: off_rot.to_array(),
+                }),
+            ],
+            grip: [None, None],
+            buttons: [VrHandButtons::default(); 2],
+            screen: VrScreenState::Playing,
+            title_or_paused: false,
+            pointer_hitting_panel: false,
+            pointer_trigger_held: false,
+            cursor_holding_item: false,
+            teleport_button_held: false,
+        };
+
+        let cfg = VisorEssentialsConfig::default();
+        assert!(cfg.require_head_facing);
+
+        // 1. Flat palm-up left controller, HMD looking down at panel -> opens after 150ms.
+        let off_pos = Vec3::new(-0.12, 1.25, -0.35);
+        let (panel_pos, _) = compose_wrist_pose(off_pos, Quat::IDENTITY, cfg.left_pose, 1.0);
+        let look_at = (panel_pos - Vec3::new(0.0, 1.60, 0.0)).normalize();
+        let look_rot = Quat::from_rotation_arc(Vec3::NEG_Z, look_at);
+        let hook = WristInventoryHook::new(cfg.clone());
+        let mut out = VrFrameOutput::default();
+        hook.on_vr_frame(&make_frame(0, look_rot, off_pos, Quat::IDENTITY), &mut out);
+        assert_eq!(out.screen_request, None);
+        let mut out = VrFrameOutput::default();
+        hook.on_vr_frame(&make_frame(160, look_rot, off_pos, Quat::IDENTITY), &mut out);
+        assert_eq!(out.screen_request, Some(VrScreenRequest::OpenInventory));
+
+        // 2. Angled ~45 deg wristwatch pose (pointing right + rolled toward eyes) -> opens after 150ms.
+        let angled_rot = Quat::from_rotation_y(-0.8) * Quat::from_rotation_z(-0.5);
+        let (angled_panel, _) = compose_wrist_pose(off_pos, angled_rot, cfg.left_pose, 1.0);
+        let angled_look = Quat::from_rotation_arc(
+            Vec3::NEG_Z,
+            (angled_panel - Vec3::new(0.0, 1.60, 0.0)).normalize(),
+        );
+        let hook2 = WristInventoryHook::new(cfg.clone());
+        let mut out = VrFrameOutput::default();
+        hook2.on_vr_frame(&make_frame(0, angled_look, off_pos, angled_rot), &mut out);
+        let mut out = VrFrameOutput::default();
+        hook2.on_vr_frame(&make_frame(160, angled_look, off_pos, angled_rot), &mut out);
+        assert_eq!(out.screen_request, Some(VrScreenRequest::OpenInventory));
+
+        // 3. HMD looking straight ahead (away from wrist) -> does NOT open.
+        let hook3 = WristInventoryHook::new(cfg);
+        let mut out = VrFrameOutput::default();
+        hook3.on_vr_frame(&make_frame(0, Quat::IDENTITY, off_pos, Quat::IDENTITY), &mut out);
+        let mut out = VrFrameOutput::default();
+        hook3.on_vr_frame(&make_frame(300, Quat::IDENTITY, off_pos, Quat::IDENTITY), &mut out);
+        assert_eq!(out.screen_request, None);
+    }
 }

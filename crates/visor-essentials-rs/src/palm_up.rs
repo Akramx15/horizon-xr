@@ -109,14 +109,6 @@ pub fn head_facing_surface(
     if panel_width <= 1e-5 || panel_height <= 1e-5 {
         return false;
     }
-    let surface_up = panel_rot * Vec3::Y;
-    let up_len_sq = surface_up.length_squared();
-    if !up_len_sq.is_finite() || up_len_sq < 1e-8 {
-        return false;
-    }
-    if surface_up.y / up_len_sq.sqrt() <= min_dot {
-        return false;
-    }
 
     let head_fwd = (head_rot * Vec3::NEG_Z).normalize_or_zero();
     let normal = (panel_rot * Vec3::Z).normalize_or_zero();
