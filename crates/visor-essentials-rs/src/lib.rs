@@ -18,7 +18,7 @@ pub const INVENTORY_PNG: &[u8] = include_bytes!("../assets/inventory.png");
 
 /// Registers the embedded `inventory.png` sprite, loads (or migrates v1 -> v2)
 /// `<home_dir>/config/visor_essentials.json`, and registers the VisorEssentials VR hooks.
-pub fn register(home_dir: &Path) {
+pub fn register(home_dir: &Path) -> Vec<&'static str> {
     horizon_hooks::vr::register_sprite(VrSprite {
         name: INVENTORY_SPRITE_NAME,
         png: INVENTORY_PNG,
@@ -27,10 +27,9 @@ pub fn register(home_dir: &Path) {
     let tp_enabled = cfg.dedicated_teleport_enabled;
     horizon_hooks::vr::register(Box::new(WristInventoryHook::new(cfg)));
     horizon_hooks::vr::register(Box::new(TeleportBindHook::new(tp_enabled)));
-    log::info!(
-        "Horizon VR Hooks: registered {:?}",
-        horizon_hooks::vr::registered_ids()
-    );
+    let ids = horizon_hooks::vr::registered_ids();
+    log::info!("Horizon VR Hooks: registered {:?}", ids);
+    ids
 }
 
 #[cfg(test)]
