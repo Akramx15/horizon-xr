@@ -409,9 +409,6 @@ impl Game<'_> {
                 self.pad_remember_focus(old.screen);
             }
             self.pad_cancel_inputs(event_loop);
-            if horizon_client::headset::screen_policy().allow_locomotion {
-                self.pad.blocked_sticks[0] = false;
-            }
         }
         self.pad.context = Some(context);
         // A registered input source drives in the pad modules' place: they read no pad and act on
@@ -886,7 +883,7 @@ impl Game<'_> {
     fn pad_move_axes(&self) -> Option<[f32; 2]> {
         let settings = &self.settings.controller;
         if !settings.enabled
-            || (self.pad_in_menu() && !horizon_client::headset::screen_policy().allow_locomotion)
+            || self.pad_in_menu()
             || !self.pad_focused()
             || (self.pad_radial_captures() && self.pad_radial_selects(0))
         {

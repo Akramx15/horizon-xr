@@ -173,8 +173,12 @@ impl Game<'_> {
     pub(super) fn vr_radial_frame(&mut self, menu: bool) {
         let settings = headset::settings();
         let hands = headset::hand_buttons();
-        let key =
-            horizon_client_input::vr_bindings::held(&settings, "questBindRadial", hands, false);
+        let key = horizon_client_input::vr_bindings::uncaptured_buttons(
+            &settings,
+            "questBindRadial",
+            hands,
+            headset::captured_buttons(),
+        ) > 0.5;
         let triggers = hands.map(|b| b.trigger > 0.5);
         let grips = hands.map(|b| b.grip > 0.5);
         let (press_level, release_level) = self.vr_trigger_levels();
@@ -360,6 +364,22 @@ impl Game<'_> {
         state.shift_by = [false; 2];
         state.pointer = [None; 2];
         state.hover = [None; 2];
+    }
+
+    /// Toggles Vivecraft's radial menu from a VR hook quick action.
+    pub(super) fn vr_radial_toggle(&mut self) {
+        if self.pad.headset.radial.shown {
+            self.vr_radial_close();
+        } else if !self.pad_in_menu()
+            && self.player.is_some()
+            && self.title.is_none()
+            && self.screen == Screen::Playing
+        {
+            let settings = headset::settings();
+            if !settings.seated() {
+                self.vr_radial_open(&settings);
+            }
+        }
     }
 
     /// `setOverlayShowing(false)`. What its buttons hold stays held, and a trigger still pressed

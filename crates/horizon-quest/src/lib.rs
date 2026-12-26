@@ -177,6 +177,13 @@ fn prepare(files: &Path, internal: Option<&Path>) -> Result<Vec<String>, String>
     }
     headset_defaults(&home);
     visor_essentials_rs::register(&home);
+    logcat::write(
+        logcat::INFO,
+        &format!(
+            "Horizon VR Hooks: registered {:?}",
+            horizon_hooks::vr::registered_ids()
+        ),
+    );
     // The headset's own settings before the game starts: the eyes' resolution
     // is fixed when the headset opens, before the game's first frame.
     horizon_client::headset::set_settings(&std::sync::Arc::new(

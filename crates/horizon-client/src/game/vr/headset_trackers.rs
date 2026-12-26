@@ -139,6 +139,8 @@ impl Game<'_> {
             self.pad.headset.trackers.touching = [None, None];
             [false; 2]
         };
+        let hook_captured = headset::captured_buttons();
+        let touching: [bool; 2] = std::array::from_fn(|h| touching[h] && !hook_captured[h].suppress_touch);
         // The hand that touches a slot of the arm's hotbar picks it with its trigger.
         let slot_hand = usize::from(settings.hud_on_main_arm());
         let on_slot = self.headset_hud_slot().is_some();
@@ -155,17 +157,25 @@ impl Game<'_> {
         let held = self.pad.headset.radial.pad_triggers;
         let taken = &mut self.pad.headset.trackers.taken;
         let captured = taken.update(levels, let_go, held, claimed);
-        // A trigger pressed on the radial menu clicks it, and nothing else.
+        // A trigger pressed on the radial menu or a VR hook overlay clicks it, and nothing else.
         let radial = self.vr_radial_triggers();
-        headset::set_triggers_captured([captured[0] || radial[0], captured[1] || radial[1]]);
+        let hook = headset::captured_buttons();
+        headset::set_triggers_captured([
+            captured[0] || radial[0] || hook[0].trigger,
+            captured[1] || radial[1] || hook[1].trigger,
+        ]);
     }
 
-    /// The triggers (main, off) whose press the radial menu or a gesture took: no attack, no use,
-    /// no click on a screen until they are let go.
+    /// The triggers (main, off) whose press the radial menu, a VR hook overlay, or a gesture took:
+    /// no attack, no use, no click on a screen until they are let go.
     pub(super) fn headset_taken_triggers(&self) -> [bool; 2] {
         let radial = self.vr_radial_triggers();
+        let hook = headset::captured_buttons();
         let taken = self.pad.headset.trackers.taken.0;
-        [taken[0] || radial[0], taken[1] || radial[1]]
+        [
+            taken[0] || radial[0] || hook[0].trigger,
+            taken[1] || radial[1] || hook[1].trigger,
+        ]
     }
 
     /// Presses or lets go of a mouse button for a gesture.

@@ -252,9 +252,7 @@ impl Game<'_> {
     pub(super) fn vr_free_move_stick(&self, pushed: [f32; 2]) -> Option<[f32; 2]> {
         let settings = headset::settings();
         let player = self.player.as_ref()?;
-        let vr_walk = matches!(self.screen, super::Screen::Inventory | super::Screen::Creative)
-            && headset::screen_policy().allow_locomotion;
-        if !headset::active() || settings.seated() || (self.screen != super::Screen::Playing && !vr_walk) {
+        if !headset::active() || settings.seated() || self.screen != super::Screen::Playing {
             return None;
         }
         let run = self.pad.headset.vr.run;
@@ -730,6 +728,7 @@ impl Game<'_> {
             let item = self.with_hand(hand, |g| g.held().map(|s| s.item.to_string()));
             held_item(item.as_deref())
         });
+        let captured = headset::captured_buttons();
         let input = SwingInput {
             now_ms: self.pad.headset.vr.clock_ms(),
             world: &world_data,
@@ -739,7 +738,7 @@ impl Game<'_> {
             entity_reach: self.entity_reach,
             shift_down: flags.shift_down,
             grabbing_ladder: [false; 2],
-            cannot_attack: [false; 2],
+            cannot_attack: captured.map(|c| c.suppress_swing),
             can_break_climbable_when_sneaking: false,
         };
         let actions = swing.tick(&settings, &input, &mut GameSwing(self));
@@ -747,7 +746,7 @@ impl Game<'_> {
         let mut attacked = false;
         for action in actions {
             match action {
-                SwingAction::Attack { hand, .. } if !attacked => {
+                SwingAction::Attack { hand, .. } if !attacked && !captured[hand].suppress_swing => {
                     attacked = true;
                     // The tick aims the click from the hand that swung.
                     self.pad.headset.set_off_pending(hand == 1);
@@ -755,7 +754,8 @@ impl Game<'_> {
                         self.vr_click(event_loop, id, MouseButton::Left, state);
                     }
                 }
-                SwingAction::Mine { hand: 0, hit, hits } if self.pad.headset.trackers.idle() => {
+                SwingAction::Mine { hand: 0, hit, hits }
+                    if self.pad.headset.trackers.idle() && !captured[0].suppress_swing => {
                     let block = super::Hit {
                         pos: hit.pos,
                         point: hit.location.to_array(),
@@ -769,7 +769,8 @@ impl Game<'_> {
                         .hold(MouseButton::Left, Duration::from_millis(50) * hits);
                     self.vr_click(event_loop, id, MouseButton::Left, ElementState::Pressed);
                 }
-                SwingAction::Tap { hand: 0, hit } if self.pad.headset.trackers.idle() => {
+                SwingAction::Tap { hand: 0, hit }
+                    if self.pad.headset.trackers.idle() && !captured[0].suppress_swing => {
                     let block = super::Hit {
                         pos: hit.pos,
                         point: hit.location.to_array(),
@@ -799,7 +800,15 @@ impl Game<'_> {
     pub(super) fn vr_eating(&mut self, event_loop: &dyn EventLoopCtl, id: winit::window::WindowId) {
         let settings = headset::settings();
         let flags = self.vr_flags();
+        let captured = headset::captured_buttons();
         let held = [Hand::Main, Hand::Off].map(|hand| {
+            let hand_idx = match hand {
+                Hand::Main => 0,
+                Hand::Off => 1,
+            };
+            if captured[hand_idx].suppress_swing || captured[hand_idx].trigger {
+                return UseAnimation::Other;
+            }
             let consumable = self.consumable_in(hand);
             let item = self.with_hand(hand, |g| g.held().map(|s| s.item.to_string()));
             item.map_or(UseAnimation::Other, |i| use_animation(&i, consumable))

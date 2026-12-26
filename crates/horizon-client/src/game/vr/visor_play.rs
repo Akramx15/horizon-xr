@@ -404,8 +404,9 @@ impl Game<'_> {
             self.pad.headset.vr.climb.is_grabbing_ladder() || self.visor.climb.is_grabbed();
         let mut task = std::mem::take(&mut self.visor.swing);
         let mut all: Vec<SwingAction> = Vec::new();
+        let captured = headset::captured_buttons();
         for hand in 0..2 {
-            if !world_data.tracking[hand] {
+            if !world_data.tracking[hand] || captured[hand].suppress_swing {
                 task.lost(hand);
                 continue;
             }

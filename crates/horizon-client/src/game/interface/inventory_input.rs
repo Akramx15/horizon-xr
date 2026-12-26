@@ -557,4 +557,315 @@ impl Game<'_> {
             self.container_changed(key);
         }
     }
+
+    // ---- Explicit-target inventory ops for VR wrist overlay (stay in Screen::Playing) ----
+
+    /// Runs a single explicit-slot inventory click via MP `remote_menu_ops` or SP `menu_ops`,
+    /// never reading `self.slot_at(self.cursor)` or OS modifiers.
+    fn wrist_slot_op(
+        &mut self,
+        slot: usize,
+        right: bool,
+        shift: bool,
+        input: horizon_client::menu::Input,
+    ) {
+        use horizon_client::menu::Input;
+        let button = i32::from(right);
+        if self.remote.is_some() {
+            if matches!(input, Input::QuickMove | Input::Swap) {
+                self.unselect_bundle(slot);
+            }
+            self.remote_menu_ops(&[(Some(slot), button, input)]);
+            return;
+        }
+        if !self.click_open_inventory(Some(slot), button, input) {
+            self.click_inventory_slot(slot, right, shift);
+        }
+        if let Some(key) = self.container {
+            self.container_changed(key);
+        }
+    }
+
+    /// Explicit-target press for the VR wrist inventory overlay. Bypasses vanilla-screen
+    /// widgets, cursor slot lookup, and OS Shift modifiers.
+    pub(super) fn inventory_press_target(
+        &mut self,
+        slot: Option<usize>,
+        outside: bool,
+        right: bool,
+        shift: bool,
+    ) {
+        use horizon_client::container_screen::Target;
+        use horizon_client::menu::Input;
+        let double = horizon_client::container_screen::double_click(
+            &mut self.last_inv_click,
+            slot,
+            right,
+            std::time::Instant::now(),
+        );
+        self.inv_double_click = double;
+        let target = Target::of(slot, outside);
+        let input = self.inv_clicks.press(
+            &target,
+            Self::screen_button(right),
+            self.carried.is_none(),
+            shift,
+            false,
+        );
+        if outside {
+            match input {
+                Some(input) => self.throw_click(right, input),
+                None if self.inv_clicks.quick_crafting().is_some() => {
+                    self.inv_drag = Some((i32::from(right), Vec::new()));
+                }
+                None => {}
+            }
+            return;
+        }
+        if let Some(slot) = slot
+            && shift
+            && slot != 200
+            && (input == Some(Input::QuickMove) || (self.carried.is_some() && !double))
+        {
+            self.last_quick_moved = self.slot_view(slot);
+        }
+        if let Some(slot) = slot
+            && slot != 200
+            && self.carried.is_some()
+        {
+            let display = slot >= Creative::DISPLAY;
+            let ty = i32::from(right);
+            if !shift && !display && self.quick_craft_accepts(slot, ty, 0) {
+                self.inv_drag = Some((ty, vec![slot]));
+            } else {
+                self.inv_drag = Some((ty, Vec::new()));
+            }
+            return;
+        }
+        if let Some(s) = slot {
+            let op = input.unwrap_or(if shift {
+                Input::QuickMove
+            } else {
+                Input::Pickup
+            });
+            self.wrist_slot_op(s, right, shift, op);
+        }
+    }
+
+    /// Updates an active quick-craft drag with an explicit hovered slot (no cursor lookup).
+    pub(super) fn inventory_drag_slot(&mut self, slot: usize) {
+        let Some((ty, slots)) = self.inv_drag.clone() else {
+            return;
+        };
+        if slot != 200
+            && slot < Creative::DISPLAY
+            && !slots.contains(&slot)
+            && self.quick_craft_accepts(slot, ty, slots.len())
+            && let Some((_, slots)) = self.inv_drag.as_mut()
+        {
+            slots.push(slot);
+        }
+    }
+
+    /// Explicit-target release for the VR wrist inventory overlay. Threads explicit `shift`
+    /// through both Shift-double-click and `inv_clicks.release`.
+    pub(super) fn inventory_release_target(
+        &mut self,
+        slot: Option<usize>,
+        outside: bool,
+        right: bool,
+        shift: bool,
+    ) {
+        use horizon_client::container_screen::{Release, Target};
+        use horizon_client::menu::Input;
+        if self.inv_double_click
+            && !right
+            && !outside
+            && let Some(slot) = slot
+            && self.pick_all_allowed(slot)
+        {
+            self.inv_double_click = false;
+            self.inv_drag = None;
+            self.inv_clicks.skip_release();
+            if shift {
+                if let Some(moved) = self.last_quick_moved.clone() {
+                    if self.remote.is_some() && self.screen != Screen::Creative {
+                        self.remote_quick_move_all(slot, &moved);
+                    } else {
+                        self.menu_session(|menu, env, to_menu| {
+                            Some(menu.quick_move_all(env, to_menu(slot)?, &moved).is_ok())
+                        });
+                        if self.remote.is_some() {
+                            self.send_creative_slots();
+                        }
+                    }
+                }
+            } else {
+                self.wrist_slot_op(slot, false, false, Input::PickupAll);
+            }
+            return;
+        }
+        let dragged = self.inv_drag.as_ref().is_some_and(|(_, s)| !s.is_empty());
+        let release = self.inv_clicks.release(
+            &Target::of(slot, outside),
+            Self::screen_button(right),
+            self.carried.is_none(),
+            dragged,
+            shift,
+            false,
+        );
+        match (release, Target::of(slot, outside)) {
+            (Release::QuickCraft, _) => self.inventory_release_target_drag(slot, shift),
+            (Release::Click(input), Target::Outside) => {
+                self.inv_drag = None;
+                self.throw_click(right, input);
+            }
+            (Release::Click(input), Target::Slot(slot)) if self.inv_drag.is_some() => {
+                self.inv_drag = None;
+                self.wrist_slot_op(slot, right, shift, input);
+            }
+            _ => self.inv_drag = None,
+        }
+    }
+
+    fn inventory_release_target_drag(&mut self, fallback_slot: Option<usize>, shift: bool) {
+        use horizon_client::menu::Input;
+        let Some((ty, slots)) = self.inv_drag.take() else {
+            return;
+        };
+        if slots.len() == 1 {
+            self.wrist_slot_op(slots[0], ty == 1, shift, Input::Pickup);
+        } else {
+            let mask = |header: i32| header | (ty << 2);
+            let mut ops = vec![(None, mask(0), Input::QuickCraft)];
+            ops.extend(
+                slots
+                    .into_iter()
+                    .map(|slot| (Some(slot), mask(1), Input::QuickCraft)),
+            );
+            ops.push((None, mask(2), Input::QuickCraft));
+            let ok = if self.remote.is_some() {
+                self.remote_menu_ops(&ops)
+            } else {
+                self.menu_ops(&ops)
+            };
+            if !ok && let Some(s) = fallback_slot {
+                self.wrist_slot_op(s, ty == 1, shift, Input::Pickup);
+            }
+        }
+        if let Some(key) = self.container {
+            self.container_changed(key);
+        }
+    }
+
+    /// Explicit-target pick/clone press or release (no `Screen::Inventory | Screen::Creative` gate).
+    pub(super) fn inventory_pick_target(&mut self, slot: usize, press: bool) {
+        use horizon_client::container_screen::{Button, Release, Target};
+        if press {
+            let was_crafting = self.inv_clicks.quick_crafting().is_some();
+            let input = self.inv_clicks.press(
+                &Target::Slot(slot),
+                Button::Middle,
+                self.carried.is_none(),
+                false,
+                self.creative,
+            );
+            match input {
+                Some(input) => {
+                    if self.remote.is_some() {
+                        self.remote_menu_ops(&[(Some(slot), 2, input)]);
+                    } else {
+                        self.click_open_inventory(Some(slot), 2, input);
+                    }
+                }
+                None if !was_crafting && self.inv_clicks.quick_crafting().is_some() => {
+                    let first = (slot != 200
+                        && slot < Creative::DISPLAY
+                        && self.quick_craft_accepts(slot, 2, 0))
+                    .then_some(slot);
+                    self.inv_drag = Some((2, first.into_iter().collect()));
+                }
+                None => {}
+            }
+        } else {
+            let dragged = self.inv_drag.as_ref().is_some_and(|(_, s)| !s.is_empty());
+            let release = self.inv_clicks.release(
+                &Target::Slot(slot),
+                Button::Middle,
+                self.carried.is_none(),
+                dragged,
+                false,
+                true,
+            );
+            match release {
+                Release::QuickCraft => self.inventory_release_target_drag(Some(slot), false),
+                Release::Click(input) => {
+                    self.inv_drag = None;
+                    if self.remote.is_some() {
+                        self.remote_menu_ops(&[(Some(slot), 2, input)]);
+                    } else {
+                        self.click_open_inventory(Some(slot), 2, input);
+                    }
+                }
+                _ => self.inv_drag = None,
+            }
+        }
+    }
+
+    /// Explicit-target slot hotkey (drop one/all, swap hotbar, swap offhand) for VR wrist inventory.
+    pub(super) fn inventory_hotkey_target(
+        &mut self,
+        slot: usize,
+        kind: horizon_hooks::vr::VrSlotHotkey,
+    ) {
+        use horizon_client::menu::Input;
+        use horizon_hooks::vr::VrSlotHotkey;
+        let (button, input) = match kind {
+            VrSlotHotkey::DropOne => (0, Input::Throw),
+            VrSlotHotkey::DropAll => (1, Input::Throw),
+            VrSlotHotkey::SwapHotbar(i) if self.carried.is_none() && i < 9 => {
+                (i32::from(i), Input::Swap)
+            }
+            VrSlotHotkey::SwapOffhand if self.carried.is_none() => (40, Input::Swap),
+            _ => return,
+        };
+        let done = if self.remote.is_some() {
+            if matches!(input, Input::Swap) {
+                self.unselect_bundle(slot);
+            }
+            self.remote_menu_ops(&[(Some(slot), button, input)])
+        } else {
+            self.click_open_inventory(Some(slot), button, input)
+        };
+        if done && let Some(key) = self.container {
+            self.container_changed(key);
+        }
+    }
+
+    /// Closes the VR wrist inventory cleanly while staying in `Screen::Playing`.
+    /// When `return_items` is false (e.g. a server pushed `OpenScreen`), only local gesture state
+    /// is discarded so the newly opened container is never closed.
+    pub(super) fn close_wrist_inventory(&mut self, return_items: bool) {
+        if !return_items {
+            self.reset_inventory_clicks();
+            return;
+        }
+        if self.remote.is_some() {
+            if self.carried.is_some() || self.craft_grid.iter().any(Option::is_some) {
+                self.remote_close_container();
+            }
+            self.reset_inventory_clicks();
+            return;
+        }
+        let mut returned: Vec<ItemStack> = self.carried.take().into_iter().collect();
+        returned.extend(self.craft_grid.iter_mut().filter_map(Option::take));
+        for stack in returned {
+            if let Some(rest) = self.add_stack_to_inventory(stack)
+                && let Some(eye) = self.eye_position()
+            {
+                self.throw_from_eyes(rest, eye, false, false);
+            }
+        }
+        self.reset_inventory_clicks();
+    }
 }

@@ -1,5 +1,5 @@
 //! Rebindable Quest gameplay inputs. Main/off follow reverseHands; poses never affect buttons.
-use crate::headset::{HandButtons, VrSettings};
+use crate::headset::{HandButtons, VrCapturedButtons, VrSettings};
 
 /// `hands` is main, off, rather than physical left, right. Values preserve analog triggers.
 pub fn value(settings: &VrSettings, action: &str, hands: [HandButtons; 2], menu: bool) -> f32 {
@@ -56,6 +56,33 @@ pub fn uncaptured_value(
     for (hand, taken) in hands.iter_mut().zip(captured) {
         if taken {
             hand.trigger = 0.0;
+        }
+    }
+    value(settings, action, hands, false)
+}
+
+/// Applies per-hand hook captures (`[main, off]`) before evaluating a Quest action binding.
+pub fn uncaptured_buttons(
+    settings: &VrSettings,
+    action: &str,
+    mut hands: [HandButtons; 2],
+    captured: [VrCapturedButtons; 2],
+) -> f32 {
+    for (hand, cap) in hands.iter_mut().zip(captured) {
+        if cap.trigger {
+            hand.trigger = 0.0;
+        }
+        if cap.grip {
+            hand.grip = 0.0;
+        }
+        if cap.primary {
+            hand.primary = false;
+        }
+        if cap.secondary {
+            hand.secondary = false;
+        }
+        if cap.stick_click {
+            hand.stick_click = false;
         }
     }
     value(settings, action, hands, false)
@@ -124,6 +151,48 @@ mod tests {
             uncaptured_value(&settings, "questBindAttack", hands, [true, true]),
             1.0
         );
+    }
+
+    #[test]
+    fn uncaptured_buttons_masks_only_captured_fields_per_logical_hand() {
+        let mut settings = VrSettings::default();
+        let hands = [
+            HandButtons {
+                trigger: 0.85,
+                grip: 0.75,
+                primary: true,
+                secondary: true,
+                stick_click: true,
+            },
+            HandButtons {
+                trigger: 0.9,
+                grip: 0.65,
+                primary: true,
+                secondary: true,
+                stick_click: true,
+            },
+        ];
+        let captured = [
+            VrCapturedButtons {
+                trigger: true,
+                grip: true,
+                primary: true,
+                secondary: false,
+                stick_click: true,
+                ..Default::default()
+            },
+            VrCapturedButtons::default(),
+        ];
+        assert_eq!(uncaptured_buttons(&settings, "questBindAttack", hands, captured), 0.0);
+        assert_eq!(uncaptured_buttons(&settings, "questBindUse", hands, captured), 0.0);
+        assert_eq!(uncaptured_buttons(&settings, "questBindJump", hands, captured), 1.0);
+        assert_eq!(uncaptured_buttons(&settings, "questBindSneak", hands, captured), 0.0);
+        assert_eq!(uncaptured_buttons(&settings, "questBindOffUse", hands, captured), 1.0);
+        assert_eq!(uncaptured_buttons(&settings, "questBindOffAttack", hands, captured), 0.9);
+        settings.set("questBindSwap", "MAIN_GRIP");
+        assert_eq!(uncaptured_buttons(&settings, "questBindSwap", hands, captured), 0.0);
+        settings.set("questBindSwap", "OFF_GRIP");
+        assert_eq!(uncaptured_buttons(&settings, "questBindSwap", hands, captured), 0.65);
     }
 
     #[test]

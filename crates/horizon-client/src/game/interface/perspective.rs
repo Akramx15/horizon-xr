@@ -1048,6 +1048,30 @@ impl Game<'_> {
         size: f32,
         offset_y: f32,
     ) {
+        self.draw_player_preview_at(
+            batch,
+            x0,
+            y0,
+            x1,
+            y1,
+            size,
+            offset_y,
+            [self.cursor.0, self.cursor.1],
+        );
+    }
+    /// Same as [`Self::draw_player_preview`], turning head/body toward an explicit `look_at` point.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_player_preview_at(
+        &self,
+        batch: &mut HudBatch,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        size: f32,
+        offset_y: f32,
+        look_at: [f32; 2],
+    ) {
         let Some(m) = self.player_model.as_ref() else {
             return;
         };
@@ -1059,8 +1083,8 @@ impl Game<'_> {
             return;
         }
         let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-        let x_angle = ((cx - self.cursor.0) / 40.0).atan();
-        let y_angle = ((cy - self.cursor.1) / 40.0).atan();
+        let x_angle = ((cx - look_at[0]) / 40.0).atan();
+        let y_angle = ((cy - look_at[1]) / 40.0).atan();
         let mut m = m.clone();
         // `extractEntityInInventory` divides the size by the entity's scale: the
         // preview is the same size whatever the player's scale.

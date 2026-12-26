@@ -170,7 +170,7 @@ impl Game<'_> {
                 self.unselect_bundle(slot);
             }
         }
-        if self.remote.is_some() && self.screen == Screen::Inventory {
+        if self.remote.is_some() && self.screen != Screen::Creative {
             // On a server the clicks are the server's: predicted and sent.
             return self.remote_menu_ops(ops);
         }
@@ -826,6 +826,10 @@ impl Game<'_> {
             return;
         };
         let held_shift = self.has_shift_down();
+        self.click_inventory_slot(slot, right, held_shift);
+    }
+    /// Singleplayer/fallback slot click with explicit `slot` and `shift` (never reads cursor or modifiers).
+    pub(super) fn click_inventory_slot(&mut self, slot: usize, right: bool, held_shift: bool) {
         if self.crafter_click(slot, held_shift, right) {
             return;
         }

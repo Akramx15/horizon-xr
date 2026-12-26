@@ -1610,6 +1610,20 @@ impl HudAtlas {
         images.push(("horizon/white".into(), 4, 4, vec![255; 64]));
         // Visor's own textures (the hotbar wheel, the movement icons, the warning, the headset).
         images.extend(crate::visor_art::images());
+        // Sprites registered by VR hooks (e.g. `visor-essentials-rs`).
+        for sprite in horizon_hooks::vr::registered_sprites() {
+            if images.iter().any(|i| i.0 == sprite.name) {
+                continue;
+            }
+            match decode_bytes(sprite.png) {
+                Ok((width, height, rgba)) => {
+                    images.push((sprite.name.to_owned(), width, height, rgba));
+                }
+                Err(e) => {
+                    log::warn!("Horizon: VR hook sprite '{}' failed to decode: {e}", sprite.name);
+                }
+            }
+        }
         // The main menu's Mods button, unless a pack brought its own icon.
         let mods_icon = crate::mods_screen::icon_image();
         if !images.iter().any(|i| i.0 == mods_icon.0) {

@@ -373,6 +373,16 @@ impl Game<'_> {
             if controller.is_none() && hand == Hand::Off && legacy_block {
                 continue;
             }
+            // Wrist-inventory anchor hand: hide only a held shield so the skinned arm stays visible.
+            let item = if controller.is_some()
+                && self.pad.headset.wrist_hide_shield_hand == Some(hand)
+                && item.as_ref().is_some_and(|s| {
+                    &*s.item == "minecraft:shield" || self.blocks_attacks(s).is_some()
+                }) {
+                None
+            } else {
+                item
+            };
             let Some(stack) = item else {
                 // renderArmWithItem: only the main hand's empty arm shows,
                 // on the main arm (the left one with the main hand set to

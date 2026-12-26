@@ -155,6 +155,8 @@ struct Session {
     /// (or none was read yet).
     hidden: Option<std::sync::Arc<[HiddenArea; 2]>>,
     hidden_stale: bool,
+    /// The controllers' aim poses cached in room space (physical left, right) for 0-lag overlays.
+    room_aim: [Option<(Vec3, Quat)>; 2],
     /// The controllers' aim and grip difference is logged once.
     logged_hands: bool,
     started: std::time::Instant,
@@ -572,6 +574,7 @@ impl Quest {
             turning: Turning::default(),
             hidden: None,
             hidden_stale: true,
+            room_aim: [None; 2],
             logged_hands: false,
             started: std::time::Instant::now(),
             quit_asked: false,
@@ -1021,8 +1024,8 @@ fn closes_the_app(event: &xr::Event<'_>) -> bool {
 /// or the off hand's direction (`VrPlayer::free_move_stick`); turned here as well, the player
 /// drifted by the angle between the main hand and that direction. In Visor's teleport mode the
 /// stick aims the arc (the game reads `input::move_stick`) and does not walk.
-fn walk_stick(stick: [f32; 2], lock_move: bool, teleports: bool) -> [f32; 2] {
-    if teleports && !lock_move { [0.0; 2] } else { stick }
+fn walk_stick(stick: [f32; 2], menu: bool, teleports: bool) -> [f32; 2] {
+    if teleports && !menu { [0.0; 2] } else { stick }
 }
 
 /// How far the comfort vignette closes in (`fovReduction`; 0 open, 1 whole) while the stick
@@ -1324,25 +1327,9 @@ impl Session {
                 self.panel = Some(tv);
             }
         }
-        // VR hook panel override (e.g. wrist-attached inventory): updates every frame.
-        let panel_override = if menu && !title {
-            input::panel_override()
-        } else {
-            None
-        };
-        if let Some(ov) = panel_override {
-            let q = Quat::from_xyzw(ov.rot[0], ov.rot[1], ov.rot[2], ov.rot[3]);
-            let rot = if q.length_squared() > 1e-8 {
-                q.normalize()
-            } else {
-                Quat::IDENTITY
-            };
-            self.panel = Some(Panel::fixed(Vec3::from_array(ov.centre), rot, ov.width));
-        }
         // The panel opens ahead of the head, focused or not (the loading screen
         // shows before the system hands over the input).
         if menu
-            && panel_override.is_none()
             && self.panel.is_none()
             && let Some((orientation, position)) = head_pose
         {
@@ -1398,6 +1385,7 @@ impl Session {
             self.screen_buttons = Default::default();
             self.play_buttons = Default::default();
             input::set_hands([None; 2]);
+            self.room_aim = [None; 2];
             input::set_room(None);
             input::set_buttons(Default::default());
             input::set_off_use(false);
@@ -1411,6 +1399,7 @@ impl Session {
         if let Some((orientation, position)) = head_pose {
             fake_hands(&mut controls, orientation, position);
         }
+        self.room_aim = controls.aim;
         let rest = self.rest.unwrap_or(Vec3::ZERO);
         let hands: [Option<input::HandPose>; 2] = std::array::from_fn(|i| {
             let (grip, aim) = controls.grip[i].zip(controls.aim[i])?;
@@ -1479,10 +1468,8 @@ impl Session {
         } else {
             main
         };
-        let policy = input::screen_policy();
-        let lock_move = menu && !policy.allow_locomotion;
         // Menus keep the fixed layout, so an accidental unbind can always be repaired.
-        let (move_stick, turn_stick) = if lock_move {
+        let (move_stick, turn_stick) = if menu {
             (sticks[off], sticks[main])
         } else {
             (sticks[move_hand], sticks[turn_hand])
@@ -1491,12 +1478,12 @@ impl Session {
         let mut pad = PadState {
             left: walk_stick(
                 move_stick,
-                lock_move,
+                menu,
                 input::stick_teleports() && !input::dedicated_teleport(),
             ),
             // The view follows the head and the aim the hand: the stick only turns
             // the body (`snap_turn`), except in menus where it scrolls.
-            right: if lock_move { turn_stick } else { [0.0; 2] },
+            right: if menu { turn_stick } else { [0.0; 2] },
             ..Default::default()
         };
         // The Quest bindings (`questBind*`) read these buttons, by default in Visor's Touch
@@ -1514,12 +1501,17 @@ impl Session {
         let buttons = self.play_buttons.update(menu, buttons);
         input::set_buttons(buttons);
         let logical = [buttons[main], buttons[off]];
+        let captured = input::captured_buttons();
         let value =
             |key| horizon_client_input::vr_bindings::value(&settings, key, logical, controls.menu);
         let held = |key| value(key) > 0.5;
-        let off_primary = held("questBindOffUse");
+        let held_uncap = |key| {
+            horizon_client_input::vr_bindings::uncaptured_buttons(&settings, key, logical, captured)
+                > 0.5
+        };
+        let off_primary = held_uncap("questBindOffUse");
         input::set_off_use(!menu && off_primary);
-        let keyboard_button = held("questBindKeyboard");
+        let keyboard_button = held_uncap("questBindKeyboard");
         if keyboard_button && !self.keyboard_button {
             input::request_keyboard_toggle();
         }
@@ -1532,35 +1524,32 @@ impl Session {
             // The game may take a trigger for a gesture (touching a button,
             // drawing a bow); on the HUD the main one picks a slot instead.
             let [main_taken, off_taken] = input::triggers_captured();
-            let attack_main = horizon_client_input::vr_bindings::uncaptured_value(
-                &settings,
-                "questBindAttack",
-                logical,
-                [main_taken, off_taken],
-            );
-            let attack_off = if input::two_handed() {
-                horizon_client_input::vr_bindings::uncaptured_value(
+            let trigger_captured = [
+                input::VrCapturedButtons {
+                    trigger: captured[0].trigger || main_taken,
+                    ..captured[0]
+                },
+                input::VrCapturedButtons {
+                    trigger: captured[1].trigger || off_taken,
+                    ..captured[1]
+                },
+            ];
+            let trig_val = |key| {
+                horizon_client_input::vr_bindings::uncaptured_buttons(
                     &settings,
-                    "questBindOffAttack",
+                    key,
                     logical,
-                    [main_taken, off_taken],
+                    trigger_captured,
                 )
+            };
+            let attack_main = trig_val("questBindAttack");
+            let attack_off = if input::two_handed() {
+                trig_val("questBindOffAttack")
             } else {
                 0.0
             };
             pad.triggers = [
-                horizon_client_input::vr_bindings::uncaptured_value(
-                    &settings,
-                    "questBindUse",
-                    logical,
-                    [main_taken, off_taken],
-                )
-                .max(horizon_client_input::vr_bindings::uncaptured_value(
-                    &settings,
-                    "questBindOffUse",
-                    logical,
-                    [main_taken, off_taken],
-                )),
+                trig_val("questBindUse").max(trig_val("questBindOffUse")),
                 if hud_slot.is_some() {
                     0.0
                 } else {
@@ -1581,11 +1570,11 @@ impl Session {
         let on_pad = horizon_client_input::vr_bindings::pad_button;
         for (held, button) in [
             // B jumps in play (`GameActionJump`); the room's own jump joins through the trackers.
-            (!lock_move && held("questBindJump"), on_pad("key.jump")),
-            (!menu && held("questBindInventory"), on_pad("key.inventory")),
-            (!menu && held("questBindDrop"), on_pad("key.drop")),
-            (!menu && held("questBindSwap"), on_pad("key.swapOffhand")),
-            (!menu && held("questBindChat"), on_pad("key.chat")),
+            (!menu && held_uncap("questBindJump"), on_pad("key.jump")),
+            (!menu && held_uncap("questBindInventory"), on_pad("key.inventory")),
+            (!menu && held_uncap("questBindDrop"), on_pad("key.drop")),
+            (!menu && held_uncap("questBindSwap"), on_pad("key.swapOffhand")),
+            (!menu && held_uncap("questBindChat"), on_pad("key.chat")),
             // Y or Menu closes a screen; in play they open the game menu (below).
             (menu && menu_pressed, Some(Button::Start)),
             // The grips page the hotbar in menus; in play they are the hotbar wheels.
@@ -1595,13 +1584,13 @@ impl Session {
                 Some(Button::RightBumper),
             ),
             (
-                !lock_move
-                    && (held("questBindSprint")
+                !menu
+                    && (held_uncap("questBindSprint")
                         || (settings.bool("autoSprint")
                             && tilt > settings.float("autoSprintThreshold"))),
                 on_pad("key.sprint"),
             ),
-            (!lock_move && held("questBindSneak"), on_pad("key.sneak")),
+            (!menu && held_uncap("questBindSneak"), on_pad("key.sneak")),
         ] {
             if let Some(button) = button {
                 pad.set(button, held);
@@ -1615,7 +1604,7 @@ impl Session {
         let x = turn_stick[0];
         // Vivecraft's turning: a flick turns the world by the increment, or it turns smoothly.
         let increment = settings.float("vrWorldRotationIncrement");
-        let turned = if lock_move {
+        let turned = if menu {
             self.turning = Turning::default();
             0.0
         } else {
@@ -1634,7 +1623,7 @@ impl Session {
                 self.turn_flash = 0.25;
             }
         }
-        let turning = if lock_move || increment != 0.0 {
+        let turning = if menu || increment != 0.0 {
             0.0
         } else {
             x.abs()
@@ -1642,7 +1631,7 @@ impl Session {
         self.turn_flash = (self.turn_flash - dt).max(0.0);
         let wanted = comfort_vignette(
             &settings,
-            if lock_move { [0.0; 2] } else { pad.left },
+            if menu { [0.0; 2] } else { pad.left },
             if self.turn_flash > 0.0 { 1.0 } else { turning },
         );
         // Visor's in-block vignette: the view darkens as the eyes near a solid block.
@@ -1670,7 +1659,7 @@ impl Session {
             // The handles under a screen: a trigger down on one holds it (`VROverlayGameScreen`).
             let mut holding = false;
             self.handles_at = None;
-            if !title && !policy.suppress_handles && let Some(panel) = self.panel.as_mut() {
+            if !title && let Some(panel) = self.panel.as_mut() {
                 let up = self.grab.update(
                     panel,
                     controls.aim,
@@ -1700,10 +1689,7 @@ impl Session {
                     .zip(controls.aim[hand])
                     .and_then(|(panel, (origin, q))| panel.hit_along(origin, q * Vec3::NEG_Z))
             };
-            if let Some(forced) = policy.force_pointer_hand {
-                self.cursor_off = forced == input::VrHand::Off;
-            } else if triggers[1] && !self.cursor_triggers[1] && !triggers[0] && hits(off).is_some()
-            {
+            if triggers[1] && !self.cursor_triggers[1] && !triggers[0] && hits(off).is_some() {
                 self.cursor_off = true;
             } else if triggers[0]
                 && !self.cursor_triggers[0]
@@ -2593,17 +2579,41 @@ impl Headset for Quest {
                     // back into the room's), shown with the HUD's blending over the world.
                     let rest = s.rest.unwrap_or(Vec3::ZERO);
                     let scale = input::world_scale();
+                    let left_handed = input::settings().left_handed();
                     let overlay_quads: Vec<xr::CompositionLayerQuad<'_, xr::Vulkan>> = (0
                         ..input::OVERLAYS)
                         .filter_map(|i| {
                             if !overlay[i] {
                                 return None;
                             }
-                            // The handles' strip is placed in the room by the panel; the others by
-                            // the game, in the play space's hand frame.
+                            // The handles' strip is placed in the room by the panel; hand-attached
+                            // overlays resolve directly against the latest room-space aim pose
+                            // (unscaled room metres, zero extra frame latency); the others come
+                            // from the game in the play space's hand frame.
                             let (at, q, width, height) = if i == input::OVERLAY_HANDLES {
                                 let (at, q, w, h) = s.handles_at?;
                                 (at, q, w, h)
+                            } else if let Some(attach) = input::overlay_attach_at(i)
+                                && let Some((aim_pos, aim_rot)) = s.room_aim[match attach.hand {
+                                    input::VrHand::Main => usize::from(!left_handed),
+                                    input::VrHand::Off => usize::from(left_handed),
+                                }]
+                            {
+                                let spec = input::overlay_at(i)?;
+                                let local_q = Quat::from_xyzw(
+                                    attach.rot[0],
+                                    attach.rot[1],
+                                    attach.rot[2],
+                                    attach.rot[3],
+                                );
+                                let local_q = if local_q.length_squared() > 1e-8 {
+                                    local_q.normalize()
+                                } else {
+                                    Quat::IDENTITY
+                                };
+                                let at_room = aim_pos + aim_rot * Vec3::from_array(attach.offset);
+                                let rot_room = (aim_rot * local_q).normalize();
+                                (at_room, rot_room, spec.width, spec.height)
                             } else {
                                 let spec = input::overlay_at(i)?;
                                 let relative = (spec.pos

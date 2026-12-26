@@ -106,6 +106,10 @@ pub(super) struct Headset {
     pub(super) vr: super::vr::VrRuntime,
     /// `ClientDataHolderVR.swingType`: how the hand moves while it swings.
     pub(super) swing_type: super::headset_hands::SwingType,
+    /// Active `horizon_hooks::vr` wrist-inventory overlay state for this frame.
+    pub(super) wrist_overlay_active: bool,
+    pub(super) wrist_ray_lengths: [Option<f32>; 2],
+    pub(super) wrist_hide_shield_hand: Option<Hand>,
 }
 
 impl Headset {
@@ -152,8 +156,7 @@ impl Game<'_> {
         self.visor_late_login();
         self.visor_update_two_handed();
         if !headset::active() {
-            headset::set_panel_override(None);
-            headset::set_screen_policy(horizon_hooks::vr::VrScreenPolicy::default());
+            self.clear_vr_hook_state();
             self.vr_clear_room_tracking(super::vr::TrackingBreak::Lost);
             return;
         }
@@ -214,7 +217,6 @@ impl Game<'_> {
         let off_panel = raw_left && at.is_none() && !self.visor_keyboard_hovered();
         if off_panel
             && !self.pad.headset.off_panel_click
-            && !headset::screen_policy().suppress_off_panel_close
             && self.title.is_none()
             && self.player.is_some()
             && !self.remote_input_pending()
@@ -297,15 +299,48 @@ impl Game<'_> {
         self.headset_trackers(event_loop, id);
     }
 
+    fn clear_vr_hook_state(&mut self) {
+        headset::set_overlay_at(headset::OVERLAY_WRIST_INVENTORY, None);
+        headset::set_overlay_attach_at(headset::OVERLAY_WRIST_INVENTORY, None);
+        headset::set_captured_buttons([horizon_hooks::vr::VrCapturedButtons::default(); 2]);
+        self.pad.headset.wrist_overlay_active = false;
+        self.pad.headset.wrist_ray_lengths = [None; 2];
+        self.pad.headset.wrist_hide_shield_hand = None;
+        self.pad.headset.vr.force_teleport_aim = false;
+    }
+
+    pub(super) fn vr_hud_stats(&mut self) -> horizon_hooks::vr::VrHudStats {
+        let Some(p) = self.player.as_mut() else {
+            return horizon_hooks::vr::VrHudStats::default();
+        };
+        let health = p.health.health();
+        let max_health = p.attribute("minecraft:max_health").unwrap_or(20.0) as f32;
+        let absorption = p.health.absorption();
+        let armor = match p.attribute("minecraft:armor") {
+            Ok(v) => v,
+            Err(_) => p.attribute("armor").unwrap_or(0.0),
+        } as i32;
+        let food = p.health.food.food;
+        let saturation = p.health.food.saturation;
+        horizon_hooks::vr::VrHudStats {
+            health,
+            max_health,
+            absorption,
+            armor,
+            food,
+            saturation,
+            xp_level: self.experience.level,
+            xp_progress: self.experience.progress,
+        }
+    }
+
     /// Runs registered `horizon_hooks::vr::VrHook`s (e.g. `visor-essentials-rs`) once per VR frame.
     fn dispatch_vr_hooks(&mut self, settings: &horizon_vivecraft::settings::VrSettings) {
         use horizon_hooks::vr::{
-            VrFrameInput, VrHandButtons, VrPose, VrScreenRequest, VrScreenState,
+            VrAction, VrCapturedButtons, VrFrameInput, VrHand, VrHandButtons, VrPose, VrQuickAction,
         };
         let Some(snap) = headset::room() else {
-            headset::set_panel_override(None);
-            headset::set_screen_policy(horizon_hooks::vr::VrScreenPolicy::default());
-            self.pad.headset.vr.force_teleport_aim = false;
+            self.clear_vr_hook_state();
             return;
         };
         let left_handed = settings.left_handed();
@@ -323,17 +358,22 @@ impl Game<'_> {
             secondary: b.secondary,
             stick_click: b.stick_click,
         };
-        let screen = if self.screen == super::Screen::Playing {
-            VrScreenState::Playing
-        } else if matches!(self.screen, super::Screen::Inventory | super::Screen::Creative)
-            && self.container.is_none()
-            && self.station.is_none()
-            && !self.screen_over_playing()
-        {
-            VrScreenState::Inventory
-        } else {
-            VrScreenState::Other
-        };
+        let playing = self.screen == super::Screen::Playing
+            && self.title.is_none()
+            && self.player.is_some()
+            && !self.pause;
+        let external_screen_open = self.screen != super::Screen::Playing
+            || self.container.is_some()
+            || self.station.is_some()
+            || self.screen_over_playing();
+        let was_wrist_active = self.pad.headset.wrist_overlay_active;
+        if was_wrist_active && self.screen != super::Screen::Playing {
+            let server_container = self.container.is_some()
+                || self.station.is_some()
+                || self.remote.as_ref().is_some_and(|r| r.menu.as_ref().is_some());
+            self.close_wrist_inventory(!server_container);
+        }
+        let world_scale = headset::world_scale();
         let tp_held = horizon_client_input::vr_bindings::held(
             settings,
             "questBindTeleport",
@@ -342,18 +382,22 @@ impl Game<'_> {
         );
         let input = VrFrameInput {
             time_ms: snap.time_ms,
-            world_scale: headset::world_scale(),
+            world_scale,
             left_handed,
             head: to_pose(snap.head),
             aim: order.map(|i| snap.aim[i].map(to_pose)),
             grip: order.map(|i| snap.grip[i].map(to_pose)),
+            room_rest: snap.rest.to_array(),
             buttons: buttons.map(to_buttons),
-            screen,
-            title_or_paused: self.title.is_some() || self.player.is_none() || self.pause,
-            pointer_hitting_panel: headset::pointer().is_some(),
-            pointer_trigger_held: headset::pointer_buttons()[0],
-            cursor_holding_item: self.carried.is_some(),
+            playing,
+            external_screen_open,
+            is_creative: self.creative,
+            spectator: self.spectator(),
+            selected_hotbar: self.selected as u8,
+            carried_present: self.carried.is_some(),
+            craft_grid_non_empty: self.craft_grid.iter().any(Option::is_some),
             teleport_button_held: tp_held,
+            hud_stats: self.vr_hud_stats(),
         };
         let out = horizon_hooks::vr::dispatch_frame(&input);
         self.pad.headset.vr.force_teleport_aim = out.force_teleport_aim;
@@ -362,37 +406,116 @@ impl Game<'_> {
                 headset::pulse(idx == 0, strength, seconds);
             }
         }
-        match out.screen_request {
-            Some(VrScreenRequest::OpenInventory)
-                if self.screen == super::Screen::Playing
-                    && self.title.is_none()
-                    && self.player.is_some()
-                    && !self.spectator() =>
-            {
-                self.press_binding("key.inventory");
-            }
-            Some(VrScreenRequest::CloseInventory)
-                if matches!(self.screen, super::Screen::Inventory | super::Screen::Creative)
-                    && self.container.is_none()
-                    && self.station.is_none() =>
-            {
-                let _ = self.key_pressed(
-                    winit::keyboard::KeyCode::Escape,
-                    winit::keyboard::KeyCode::Escape,
-                );
-            }
-            _ => {}
-        }
-        if matches!(self.screen, super::Screen::Inventory | super::Screen::Creative)
-            && self.container.is_none()
-            && self.station.is_none()
-            && out.screen_policy.wrist_attached
+        if let Some(spec) = out.wrist_overlay
+            && !self.pad_in_menu()
         {
-            headset::set_panel_override(out.panel_override);
-            headset::set_screen_policy(out.screen_policy);
+            let room_pos = glam::Vec3::from_array(spec.room_pos);
+            let play_pos =
+                (room_pos - snap.rest) * world_scale + glam::Vec3::Y * ((world_scale - 1.0) * snap.rest.y);
+            let q = glam::Quat::from_xyzw(spec.rot[0], spec.rot[1], spec.rot[2], spec.rot[3]);
+            let rot = if q.length_squared() > 1e-8 {
+                q.normalize()
+            } else {
+                glam::Quat::IDENTITY
+            };
+            // With `attach = Some`, horizon-xr uses width/height directly in unscaled room metres.
+            let (width, height) = if spec.attach.is_some() {
+                (spec.width, spec.height)
+            } else {
+                (spec.width * world_scale, spec.height * world_scale)
+            };
+            headset::set_overlay_at(
+                headset::OVERLAY_WRIST_INVENTORY,
+                Some(headset::OverlaySpec {
+                    pos: play_pos,
+                    rot,
+                    width,
+                    height,
+                }),
+            );
+            headset::set_overlay_attach_at(headset::OVERLAY_WRIST_INVENTORY, spec.attach);
+            self.pad.headset.wrist_overlay_active = true;
+            self.pad.headset.wrist_ray_lengths = out.overlay_ray_lengths;
+            self.pad.headset.wrist_hide_shield_hand = out.hide_shield_hand.map(|h| match h {
+                VrHand::Main => Hand::Main,
+                VrHand::Off => Hand::Off,
+            });
         } else {
-            headset::set_panel_override(None);
-            headset::set_screen_policy(horizon_hooks::vr::VrScreenPolicy::default());
+            headset::set_overlay_at(headset::OVERLAY_WRIST_INVENTORY, None);
+            headset::set_overlay_attach_at(headset::OVERLAY_WRIST_INVENTORY, None);
+            self.pad.headset.wrist_overlay_active = false;
+            self.pad.headset.wrist_ray_lengths = [None; 2];
+            self.pad.headset.wrist_hide_shield_hand = None;
+        }
+        // Always propagate release-neutral capture guards even when the overlay just hid/closed.
+        headset::set_captured_buttons(if self.pad_in_menu() {
+            [VrCapturedButtons::default(); 2]
+        } else {
+            out.captured_buttons
+        });
+        for action in out.actions {
+            match action {
+                VrAction::InventoryPress {
+                    slot,
+                    outside,
+                    right,
+                    shift,
+                } => self.inventory_press_target(slot.map(usize::from), outside, right, shift),
+                VrAction::InventoryDrag { slot } => self.inventory_drag_slot(usize::from(slot)),
+                VrAction::InventoryRelease {
+                    slot,
+                    outside,
+                    right,
+                    shift,
+                } => self.inventory_release_target(slot.map(usize::from), outside, right, shift),
+                VrAction::InventoryCancelDrag => self.reset_inventory_clicks(),
+                VrAction::InventoryPick { slot, press } => {
+                    self.inventory_pick_target(usize::from(slot), press);
+                }
+                VrAction::InventoryHotkey { slot, kind } => {
+                    self.inventory_hotkey_target(usize::from(slot), kind);
+                }
+                VrAction::InventoryCloseReturn => self.close_wrist_inventory(true),
+                VrAction::QuickAction(qa) => match qa {
+                    VrQuickAction::OpenVanillaInventory => self.press_binding("key.inventory"),
+                    VrQuickAction::SwapOffhand => {
+                        let _ = self.key_pressed(
+                            winit::keyboard::KeyCode::KeyF,
+                            winit::keyboard::KeyCode::KeyF,
+                        );
+                    }
+                    VrQuickAction::DropHeld(all) => {
+                        let had_ctrl = self.modifiers.control_key();
+                        if all && !had_ctrl {
+                            self.press_modifier_key(winit::keyboard::KeyCode::ControlLeft, true);
+                        }
+                        let _ = self.key_pressed(
+                            winit::keyboard::KeyCode::KeyQ,
+                            winit::keyboard::KeyCode::KeyQ,
+                        );
+                        if all && !had_ctrl {
+                            self.press_modifier_key(winit::keyboard::KeyCode::ControlLeft, false);
+                        }
+                    }
+                    VrQuickAction::OpenGameMenu => headset::request_game_menu(),
+                    VrQuickAction::ToggleKeyboard => self.vr_keyboard_toggle(),
+                    VrQuickAction::ToggleRadial => self.vr_radial_toggle(),
+                    VrQuickAction::SelectHotbar(i) => {
+                        if (i as usize) < 9 {
+                            self.hotbar_presses.push(i as usize);
+                        }
+                    }
+                    VrQuickAction::RunCommand(cmd) => {
+                        let trimmed = cmd.strip_prefix('/').unwrap_or(&cmd);
+                        if self.remote.is_some() {
+                            self.send_command(trimmed);
+                        } else {
+                            let _ = self.run_command(trimmed);
+                        }
+                    }
+                    VrQuickAction::PressKeyMapping(k) => self.press_binding(k),
+                },
+            }
         }
     }
 
@@ -422,12 +545,19 @@ impl Game<'_> {
     /// slot, feels it, and its trigger selects it; the off hand's slot swaps the hands' items.
     fn headset_hud_slots(&mut self) {
         let main = !headset::settings().hud_on_main_arm();
+        let hand_idx = usize::from(!main);
+        let cap = headset::captured_buttons()[hand_idx];
+        if cap.suppress_touch {
+            self.pad.headset.hud_slot = None;
+            self.pad.headset.hud_trigger = false;
+            return;
+        }
         let slot = headset::hud_slot();
         if slot != self.pad.headset.hud_slot && slot.is_some() {
             headset::pulse(main, 0.3, 0.02);
         }
         self.pad.headset.hud_slot = slot;
-        let pressed = headset::hand_buttons()[usize::from(!main)].trigger > 0.5;
+        let pressed = !cap.trigger && headset::hand_buttons()[hand_idx].trigger > 0.5;
         let click = pressed && !self.pad.headset.hud_trigger;
         self.pad.headset.hud_trigger = pressed;
         if !click || self.screen != super::Screen::Playing || self.spectator() {
@@ -518,7 +648,8 @@ impl Game<'_> {
         headset::off_use()
             || (self.offhand_redirect.is_some()
                 && off.trigger > 0.5
-                && !self.vr_radial_triggers()[1])
+                && !self.vr_radial_triggers()[1]
+                && !headset::captured_buttons()[1].trigger)
             || self.pad.headset.off_pending
             || self.pad.headset.eating == Some(Hand::Off)
             || self.used_hand() == Some(Hand::Off)
@@ -581,7 +712,7 @@ impl Game<'_> {
             self.pad.headset.head_yaw = None;
             return;
         }
-        if snap != 0.0 && (!self.pad_in_menu() || headset::screen_policy().allow_locomotion) {
+        if snap != 0.0 && !self.pad_in_menu() {
             self.turn_player(f64::from(snap / 0.15), 0.0);
         }
         let followed = followed_yaw(
@@ -906,7 +1037,9 @@ impl Game<'_> {
             || self.pad.headset.vr.keyboard.showing()
             || self.vr_radial_shown();
         let settings = headset::settings();
-        let touching = settings.bool("vrTouchHotbar") && headset::hud_slot().is_some();
+        let touching = !self.pad.headset.wrist_overlay_active
+            && settings.bool("vrTouchHotbar")
+            && headset::hud_slot().is_some();
         // The hand that touches is the one without the HUD.
         let off_touches = touching && settings.hud_on_main_arm();
         [off || (touching && !off_touches), off || off_touches]
@@ -1145,14 +1278,15 @@ impl Game<'_> {
             }
             return;
         }
-        // The hands that point at Vivecraft's radial menu draw their ray to it, and their
-        // crosshair goes (`VREffectsHelper`: none while the hand is on the radial).
+        // The hands that point at Vivecraft's radial menu or a VR hook's wrist overlay draw their
+        // ray to it, and their crosshair goes (`VREffectsHelper`: none while aiming at an overlay).
         let radial = self.vr_radial_ray_lengths();
+        let wrist = self.pad.headset.wrist_ray_lengths;
         for (i, hand) in [headset::main_hand(), headset::off_hand()]
             .into_iter()
             .enumerate()
         {
-            if let (Some(hand), Some(length)) = (hand, radial[i]) {
+            if let (Some(hand), Some(length)) = (hand, wrist[i].or(radial[i])) {
                 on_top.push(menu_pointer_line(camera, body, hand.aim, length));
             }
         }
@@ -1186,7 +1320,7 @@ impl Game<'_> {
         };
         // Vivecraft's yaw is the world's, ours is the play space's.
         let aim = headset::aim().unwrap_or([self.yaw, self.pitch]);
-        if radial[0].is_none() {
+        if radial[0].is_none() && wrist[0].is_none() {
             self.push_crosshair(&settings, camera, &target, [aim[0] + body, aim[1]], sprite);
         }
         // The off hand's too (`horizonOffhandCrosshair`, Horizon's): its trigger attacks and
@@ -1195,6 +1329,7 @@ impl Game<'_> {
         if settings.bool("horizonOffhandCrosshair")
             && !settings.seated()
             && radial[1].is_none()
+            && wrist[1].is_none()
             && headset::off_hand().is_some()
             && let Some(target) = self.headset_target(true)
         {

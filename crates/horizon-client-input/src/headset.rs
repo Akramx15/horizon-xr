@@ -10,7 +10,7 @@ use crate::gamepad::PadState;
 use glam::{Quat, Vec3};
 use std::sync::Mutex;
 
-pub use horizon_hooks::vr::{VrHand, VrPanelOverride, VrScreenPolicy};
+pub use horizon_hooks::vr::{VrCapturedButtons, VrHand, VrOverlayAttach};
 pub use horizon_vivecraft::modes::{FreeMove, HudLock, PointerElement};
 pub use horizon_vivecraft::settings::VrSettings;
 use std::sync::Arc;
@@ -27,9 +27,9 @@ pub struct HandPose {
 }
 
 /// How many second panels the game can show beside the HUD: the hand's overlay (the hotbar wheel,
-/// the movement state), the chat, the handles of a screen, the keyboard, the off-hand wheel and
-/// Vivecraft's radial menu.
-pub const OVERLAYS: usize = 6;
+/// the movement state), the chat, the handles of a screen, the keyboard, the off-hand wheel,
+/// Vivecraft's radial menu and a VR hook's wrist inventory.
+pub const OVERLAYS: usize = 7;
 /// The overlay slots.
 pub const OVERLAY_HAND: usize = 0;
 pub const OVERLAY_CHAT: usize = 1;
@@ -41,6 +41,8 @@ pub const OVERLAY_OFFHAND: usize = 4;
 /// Vivecraft's radial menu (`RadialHandler`): a panel of its own, fixed in the room where it
 /// opened, shown in play (the game goes on behind it).
 pub const OVERLAY_RADIAL: usize = 5;
+/// Independent wrist-attached inventory overlay driven by a registered `VrHook`.
+pub const OVERLAY_WRIST_INVENTORY: usize = 6;
 
 /// The handles below a screen's panel and what is going on with them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -173,6 +175,8 @@ struct State {
     /// (`InteractiveHotbarModule`).
     hud_slot: Option<usize>,
     overlays: [Option<OverlaySpec>; OVERLAYS],
+    /// Optional hand-local attachment per overlay slot, resolved in room space by the XR layer.
+    overlay_attach: [Option<VrOverlayAttach>; OVERLAYS],
     /// The handles under the screen's panel (`VROverlay.isCursorOnDragHandle`) and what a hand
     /// does with them now.
     screen_handles: ScreenHandles,
@@ -193,10 +197,8 @@ struct State {
     stick_teleports: bool,
     /// A dedicated button (`questBindTeleport`) triggers teleport alongside free movement.
     dedicated_teleport: bool,
-    /// Hook-driven panel placement override (e.g. wrist-attached inventory).
-    panel_override: Option<horizon_hooks::vr::VrPanelOverride>,
-    /// Hook-driven panel & locomotion policy while a VR hook owns the open screen.
-    screen_policy: horizon_hooks::vr::VrScreenPolicy,
+    /// Per-hand button/gesture captures requested by VR hooks, indexed `[main, off]`.
+    captured_buttons: [VrCapturedButtons; 2],
     /// The move stick as the controller gave it (the pad has it zeroed while teleporting).
     move_stick: [f32; 2],
     /// Where the next menu panel opens (play space, from the rest point):
@@ -271,6 +273,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     pointer_distance: None,
     hud_slot: None,
     overlays: [None; OVERLAYS],
+    overlay_attach: [None; OVERLAYS],
     screen_handles: ScreenHandles {
         visible: false,
         dragging: false,
@@ -285,15 +288,16 @@ static STATE: Mutex<State> = Mutex::new(State {
     pointer_off: false,
     stick_teleports: false,
     dedicated_teleport: false,
-    panel_override: None,
-    screen_policy: horizon_hooks::vr::VrScreenPolicy {
-        wrist_attached: false,
-        allow_locomotion: false,
-        suppress_handles: false,
-        suppress_backdrop: false,
-        suppress_off_panel_close: false,
-        force_pointer_hand: None,
-    },
+    captured_buttons: [VrCapturedButtons {
+        trigger: false,
+        grip: false,
+        primary: false,
+        secondary: false,
+        stick_click: false,
+        suppress_swing: false,
+        suppress_touch: false,
+        suppress_hotbar_wheel: false,
+    }; 2],
     move_stick: [0.0; 2],
     triggers_captured: [false; 2],
     two_handed: false,
@@ -422,6 +426,13 @@ pub fn set_overlay_at(slot: usize, overlay: Option<OverlaySpec>) {
 }
 pub fn overlay_at(slot: usize) -> Option<OverlaySpec> {
     with(|s| s.overlays[slot].filter(|_| s.active))
+}
+/// Optional hand-local attachment for an overlay slot, resolved in room space by the XR layer.
+pub fn set_overlay_attach_at(slot: usize, attach: Option<VrOverlayAttach>) {
+    with(|s| s.overlay_attach[slot] = attach);
+}
+pub fn overlay_attach_at(slot: usize) -> Option<VrOverlayAttach> {
+    with(|s| s.overlay_attach[slot].filter(|_| s.active))
 }
 
 pub fn set_screen_handles(handles: ScreenHandles) {
@@ -605,23 +616,16 @@ pub fn set_dedicated_teleport(on: bool) {
 pub fn dedicated_teleport() -> bool {
     with(|s| s.active && s.dedicated_teleport)
 }
-/// Per-frame panel pose override supplied by a registered `horizon_hooks::vr::VrHook`.
-pub fn set_panel_override(ov: Option<horizon_hooks::vr::VrPanelOverride>) {
-    with(|s| s.panel_override = ov);
+/// Per-hand button/gesture captures supplied by registered `VrHook`s, indexed `[main, off]`.
+pub fn set_captured_buttons(captured: [VrCapturedButtons; 2]) {
+    with(|s| s.captured_buttons = captured);
 }
-pub fn panel_override() -> Option<horizon_hooks::vr::VrPanelOverride> {
-    with(|s| s.panel_override.filter(|_| s.active))
-}
-/// Per-frame screen/locomotion policy supplied by a registered `horizon_hooks::vr::VrHook`.
-pub fn set_screen_policy(policy: horizon_hooks::vr::VrScreenPolicy) {
-    with(|s| s.screen_policy = policy);
-}
-pub fn screen_policy() -> horizon_hooks::vr::VrScreenPolicy {
+pub fn captured_buttons() -> [VrCapturedButtons; 2] {
     with(|s| {
         if s.active {
-            s.screen_policy
+            s.captured_buttons
         } else {
-            horizon_hooks::vr::VrScreenPolicy::default()
+            [VrCapturedButtons::default(); 2]
         }
     })
 }
