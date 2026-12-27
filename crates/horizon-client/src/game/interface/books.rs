@@ -120,7 +120,7 @@ impl BookScreen {
 }
 /// The pages a book screen reads: a written book's components (so their
 /// click events stay), else a writable book's text.
-fn view_pages(data: Option<&StackData>) -> Vec<Text> {
+pub(super) fn view_pages(data: Option<&StackData>) -> Vec<Text> {
     let Some(data) = data else { return Vec::new() };
     let Some(w) = &data.written else {
         return data.writable_pages.iter().map(Text::untrusted).collect();
@@ -1229,7 +1229,7 @@ impl Game<'_> {
     /// A `LecternMenu` button of the open lectern screen: on a server it is
     /// sent (`handleInventoryButtonClick`); here the lectern's menu takes it
     /// with the player's inventory, and the screen follows the block entity.
-    fn lectern_button(&mut self, key: (i32, i32, i32), id: i32) {
+    pub(super) fn lectern_button(&mut self, key: (i32, i32, i32), id: i32) {
         if self.remote.is_some() {
             let _ = self.remote_button_click(id);
             return;
@@ -1344,6 +1344,9 @@ impl Game<'_> {
     /// A server's `minecraft:lectern` menu: LecternScreen, its book and
     /// page to come (`remote_lectern_book`, `remote_lectern_page`).
     pub(super) fn remote_open_lectern(&mut self, key: (i32, i32, i32)) {
+        if crate::game::vr_immersive::vr_lectern_hide(key) {
+            return;
+        }
         self.open_book(BookScreen::View {
             pages: Vec::new(),
             page: 0,
@@ -1352,6 +1355,11 @@ impl Game<'_> {
     }
     /// `LecternScreen.bookChanged`: the menu's book slot.
     pub(super) fn remote_lectern_book(&mut self, book: Option<ItemStack>) {
+        if crate::game::vr_immersive::vr_lectern_pages(view_pages(
+            book.as_ref().and_then(ItemStack::data),
+        )) {
+            return;
+        }
         if let Some(BookScreen::View {
             lectern: Some(_),
             pages,
@@ -1364,6 +1372,9 @@ impl Game<'_> {
     }
     /// `LecternScreen.pageChanged`: the menu's page data slot.
     pub(super) fn remote_lectern_page(&mut self, value: i32) {
+        if crate::game::vr_immersive::vr_lectern_page(value) {
+            return;
+        }
         if let Some(BookScreen::View {
             lectern: Some(_),
             pages,

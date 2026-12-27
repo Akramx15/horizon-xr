@@ -11,7 +11,6 @@
 //! `TrackerBroadcaster` (commit b4f3fc8be0e67f517c3e98c07ac1b5510eaf3d24). Copyright (C)
 //! Phoenix-Ra and Visor contributors; MPL-2.0, see crates/horizon-visor/LICENSE-MPL-2.0. The
 //! state machine is in the `horizon-visor` crate (`server`); this file moves bytes.
-use super::commands::Target;
 use super::{Game, Hand};
 use horizon_protocol::packets::{configuration::CustomPayload, play, play::Clientbound as C};
 use horizon_visor::{
@@ -71,30 +70,42 @@ impl Game<'_> {
     /// off hand held some hotbar slot instead of the inventory's off-hand slot, and a headset
     /// has no way to edit that file.
     fn visor_load_settings(&mut self) {
-        if self.visor_server.loaded {
-            return;
-        }
-        self.visor_server.loaded = true;
-        if self.options.dedicated.is_some() {
-            let path = std::path::Path::new("server_settings.yml");
-            match std::fs::read_to_string(path) {
-                Ok(text) => {
-                    let mut settings = ServerSettings::default();
-                    settings.apply_text(&text);
-                    self.visor_server.server.settings = settings;
-                }
-                Err(_) => {
-                    let text = ServerSettings::default().to_file_text();
-                    if let Err(e) = std::fs::write(path, text) {
-                        log::warn!("Visor: could not write {}: {e}", path.display());
+        let was_loaded = self.visor_server.loaded;
+        if !was_loaded {
+            self.visor_server.loaded = true;
+            if self.options.dedicated.is_some() {
+                let path = std::path::Path::new("server_settings.yml");
+                match std::fs::read_to_string(path) {
+                    Ok(text) => {
+                        let mut settings = ServerSettings::default();
+                        settings.apply_text(&text);
+                        self.visor_server.server.settings = settings;
+                    }
+                    Err(_) => {
+                        let text = ServerSettings::default().to_file_text();
+                        if let Err(e) = std::fs::write(path, text) {
+                            log::warn!("Visor: could not write {}: {e}", path.display());
+                        }
                     }
                 }
             }
         }
         if self.options.dedicated.is_none() || self.serving.is_some() {
             let two_handed = horizon_client::headset::settings().bool("horizonTwoHandedPlay");
-            self.visor_server.server.settings.two_handed_vr =
-                ServerSettings::local_world(two_handed).two_handed_vr;
+            let next = ServerSettings::local_world(two_handed).two_handed_vr;
+            if !was_loaded || self.visor_server.server.settings.two_handed_vr != next {
+                self.visor_server.server.settings.two_handed_vr = next;
+                if was_loaded && let Some(host) = self.lan.as_ref() {
+                    let pkt = payload(&S2c::ServerSettings(
+                        self.visor_server.server.settings.to_client_text(),
+                    ));
+                    for g in &host.hub.guests {
+                        if g.placed && self.visor_server.server.is_vr(g.uuid) {
+                            host.hub.send_to(g.conn, &pkt);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -193,7 +204,7 @@ impl Game<'_> {
                 // `absSnapTo(x, y, z)`, keeping the rotation. The Java does not check the
                 // limits either: they are the client's.
                 let pos = [f64::from(x), f64::from(y), f64::from(z)];
-                let _ = self.as_guest(conn, |g| g.teleport_to(Target::Player, pos, None, true));
+                let _ = self.as_guest(conn, |g| g.teleport_to_keep_rotation(pos));
             }
             Action::ResetFall => {
                 let _ = self.as_guest(conn, |g| {
@@ -652,7 +663,11 @@ impl Game<'_> {
         {
             return;
         }
+        let prev_two = self.visor_server.server.settings.two_handed_vr;
         self.visor_load_settings();
+        if self.visor_server.server.settings.two_handed_vr != prev_two {
+            self.visor_sync_hands();
+        }
         let Some(host) = self.lan.as_ref() else {
             return;
         };

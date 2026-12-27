@@ -1057,6 +1057,12 @@ impl Game<'_> {
                 self.pad_step(event_loop, button);
                 self.pad.menu.repeat = Some((button, Instant::now(), false));
             }
+            // In VR, Right Grip acts as Shift in inventory/creative screens rather than
+            // turning recipe book pages or switching creative tabs.
+            Button::RightBumper
+                if horizon_client::headset::active()
+                    && matches!(self.screen, Screen::Inventory | Screen::Creative)
+                    && self.title.is_none() => {}
             // The recipe book open: bumpers turn its pages, triggers change its category.
             Button::LeftBumper | Button::RightBumper if self.pad_recipe_book_showing() => {
                 self.pad_recipe_page(button == Button::RightBumper);
@@ -2141,9 +2147,16 @@ impl Game<'_> {
 
     /// Visor opens its keyboard with the chat and with a sign (`VROverlayGameScreen.onScreenChanged`):
     /// here the on-screen keyboard opens on the screen's panel, once per screen; closing it keeps
-    /// it closed for that screen.
+    /// it closed for that screen. Respects `autoOpenKeyboard` (`OFF`, `CHAT`, `ON`).
     pub(super) fn headset_auto_keyboard(&mut self) {
-        let typing = self.pad_typing();
+        let settings = horizon_client::headset::settings();
+        let mode = settings.enum_name("autoOpenKeyboard");
+        let allow_auto = match mode {
+            "ON" => true,
+            "CHAT" => self.screen == Screen::Chat && self.title.is_none(),
+            _ => false,
+        };
+        let typing = allow_auto && self.pad_typing();
         // Visor's own keyboard (`visorKeyboard`, on by default); Horizon's on-screen keyboard is
         // only the fallback for a player who turned that off.
         if self.visor_keyboard_wanted() {

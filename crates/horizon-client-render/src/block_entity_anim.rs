@@ -42,6 +42,23 @@ pub fn direction_index(name: &str) -> Option<u8> {
     DIRECTIONS.iter().position(|d| *d == name).map(|i| i as u8)
 }
 
+/// Fast atomic idle guard so `lid()` takes zero mutex locks when no chest lid is held in VR.
+pub static VR_HELD_LID_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The chest (both halves) whose lid an ImmersiveMC hand holds, and how open it is.
+pub static VR_HELD_LID: std::sync::Mutex<Option<([[i32; 3]; 2], f32)>> =
+    std::sync::Mutex::new(None);
+
+/// Updates the ImmersiveMC held chest lid override and its atomic fast-path guard.
+pub fn set_vr_held_lid(held: Option<([[i32; 3]; 2], f32)>) {
+    if held.is_none() && !VR_HELD_LID_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    *VR_HELD_LID.lock().unwrap_or_else(|e| e.into_inner()) = held;
+    VR_HELD_LID_ACTIVE.store(held.is_some(), std::sync::atomic::Ordering::Release);
+}
+
 /// `ChestLidController`, shared by `ChestBlockEntity` (chests, trapped and
 /// copper chests) and `EnderChestBlockEntity`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -995,6 +1012,13 @@ impl BlockEntityAnims {
     }
     /// `getOpenNess(partial)` of the chest or ender chest at `pos`.
     pub fn lid(&self, pos: [i32; 3], partial: f32) -> f32 {
+        // ImmersiveMC (VR port): a lid a hand holds stands where the hand put it.
+        if VR_HELD_LID_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+            && let Some((held, openness)) = *VR_HELD_LID.lock().unwrap_or_else(|e| e.into_inner())
+            && held.contains(&pos)
+        {
+            return openness;
+        }
         self.chests
             .get(&pos)
             .map_or(0.0, |l| l.get_openness(partial))

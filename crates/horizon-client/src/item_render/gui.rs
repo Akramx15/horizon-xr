@@ -613,6 +613,28 @@ pub fn enchanting_book_pages(flip: f32) -> (f32, f32) {
     (page(0.25), page(0.75))
 }
 
+/// The book model under any `pose` (VR: ImmersiveMC's lectern book).
+#[allow(clippy::too_many_arguments)]
+pub fn submit_world_book(
+    renderer: &ItemRenderer,
+    sprites: &HashMap<String, Rect>,
+    pose: Mat4,
+    open: f32,
+    page1: f32,
+    page2: f32,
+    sink: &mut dyn super::ItemSink,
+) {
+    // ImmersiveMC's written-book texture, else the enchanting table's.
+    let texture = [
+        "immersivemc:immersive/nahnotfox_written_book",
+        "entity/enchantment/enchanting_table_book",
+    ]
+    .into_iter()
+    .find(|t| sprites.contains_key(*t))
+    .unwrap_or_default();
+    super::special::submit_book(renderer, pose, open, page1, page2, sprites, texture, sink);
+}
+
 /// `GuiGraphicsExtractor.book` from `EnchantmentScreen.extractBook`: the
 /// enchanting table's book, `open` (0 to 1) and turning its pages with
 /// `flip`, in the 38x31 box at `(x0, y0)`.
@@ -634,6 +656,7 @@ pub fn draw_enchanting_book(
         page1,
         page2,
         sprites,
+        "entity/enchantment/enchanting_table_book",
         &mut quads,
     );
     draw_quads(

@@ -141,6 +141,7 @@ impl Game<'_> {
     /// last server; a headset says its HANDSHAKE (Visor) and, when the player or the server
     /// does not take Visor, its VERSION (Vivecraft).
     pub(super) fn vr_login(&mut self) {
+        super::vr_immersive::vr_imc_reset();
         let preference = Preference::of(&headset::settings());
         self.visor.logged_in_with_headset = headset::active();
         self.visor.waited = 0;

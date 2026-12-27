@@ -79,13 +79,13 @@ pub const DEFS: &[Def] = &[
     Def {
         key: "questBindOffAttack",
         kind: Kind::Enum(QUEST_BUTTON),
-        default: "OFF_TRIGGER",
+        default: "OFF_SECONDARY",
         range: None,
     },
     Def {
         key: "questBindJump",
         kind: Kind::Enum(QUEST_BUTTON),
-        default: "MAIN_SECONDARY",
+        default: "MAIN_PRIMARY",
         range: None,
     },
     Def {
@@ -97,13 +97,13 @@ pub const DEFS: &[Def] = &[
     Def {
         key: "questBindUse",
         kind: Kind::Enum(QUEST_BUTTON),
-        default: "MAIN_PRIMARY",
+        default: "MAIN_SECONDARY",
         range: None,
     },
     Def {
         key: "questBindOffUse",
         kind: Kind::Enum(QUEST_BUTTON),
-        default: "OFF_PRIMARY",
+        default: "OFF_TRIGGER",
         range: None,
     },
     Def {
@@ -121,7 +121,7 @@ pub const DEFS: &[Def] = &[
     Def {
         key: "questBindSwap",
         kind: Kind::Enum(QUEST_BUTTON),
-        default: "NONE",
+        default: "OFF_STICK",
         range: None,
     },
     Def {
@@ -171,13 +171,13 @@ pub const DEFS: &[Def] = &[
     Def {
         key: "questBindMenu",
         kind: Kind::Enum(QUEST_BUTTON),
-        default: "OFF_SECONDARY",
+        default: "NONE",
         range: None,
     },
     Def {
         key: "questBindTeleport",
         kind: Kind::Enum(QUEST_BUTTON),
-        default: "NONE",
+        default: "OFF_PRIMARY",
         range: None,
     },
     Def {
@@ -1756,7 +1756,7 @@ pub const DEFS: &[Def] = &[
     Def {
         key: "horizonTwoHandedPlay",
         kind: Kind::Bool,
-        default: "false",
+        default: "true",
         range: None,
     },
     // Horizon only: the stereo world pass leaves out the sections its last occlusion tests did

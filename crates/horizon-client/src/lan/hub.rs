@@ -2234,6 +2234,15 @@ impl Hub {
         self.teleport_relative(i, Some(position), relatives);
     }
 
+    /// A position-only teleport (VR Visor/Vivecraft `Action::Teleport`):
+    /// moves the player to `position` while keeping look angles untouched
+    /// (`Relative.Y_ROT | Relative.X_ROT`, sent as 0.0 relative rotation).
+    pub fn teleport_position_only(&mut self, i: usize, position: [f64; 3]) {
+        self.reset_flying_ticks(i);
+        use play::relative::{X_ROT, Y_ROT};
+        self.teleport_relative(i, Some(position), Y_ROT | X_ROT);
+    }
+
     /// A command's teleport to `position` (`ServerGamePacketListenerImpl.teleport`
     /// with `TeleportCommand.performTeleport`'s relatives): the motion of a
     /// relative axis is kept (`Relative.DELTA_*`, from `Relative.direction`),

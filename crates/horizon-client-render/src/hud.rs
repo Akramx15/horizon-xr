@@ -4280,9 +4280,46 @@ impl HudRenderer {
         batch: &HudBatch,
         size: [u32; 2],
         vertices: std::ops::Range<u32>,
-        mut timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
+        timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
     ) {
-        if vertices.is_empty() || size.contains(&0) {
+        self.draw_range_cleared(
+            encoder, target, coverage, depth, batch, size, vertices, timing, None,
+        );
+    }
+    /// Draw part of the prepared batch, optionally clearing `target` on the first pass so
+    /// headset HUD/overlay panels avoid a separate clear-only pass on tiled GPUs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_range_cleared(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        coverage: Option<&wgpu::TextureView>,
+        depth: &wgpu::TextureView,
+        batch: &HudBatch,
+        size: [u32; 2],
+        vertices: std::ops::Range<u32>,
+        mut timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
+        clear: Option<wgpu::Color>,
+    ) {
+        if size.contains(&0) {
+            return;
+        }
+        if vertices.is_empty() {
+            if let Some(color) = clear {
+                drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("HUD clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(color),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                }));
+            }
             return;
         }
         let mut attachments = [None, None];
@@ -4303,10 +4340,30 @@ impl HudRenderer {
             attachment_count = 1;
         }
         let runs = batch.runs_in(vertices);
+        if runs.is_empty() {
+            if let Some(color) = clear {
+                if let Some(att) = attachments[0].as_mut() {
+                    att.ops.load = wgpu::LoadOp::Clear(color);
+                }
+                drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("HUD clear"),
+                    color_attachments: &attachments[..attachment_count],
+                    ..Default::default()
+                }));
+            }
+            return;
+        }
         let mut at = 0;
         while at < runs.len() {
             let (clip, pass_runs) = hud_pass_runs(&runs[at..]);
             let end = at + pass_runs;
+            if let Some(att) = attachments[0].as_mut() {
+                att.ops.load = if at == 0 {
+                    clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear)
+                } else {
+                    wgpu::LoadOp::Load
+                };
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("HUD"),
                 timestamp_writes: timing.as_deref_mut().and_then(|t| t.writes("HUD")),

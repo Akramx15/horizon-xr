@@ -214,7 +214,7 @@ fn workers_for(cores: usize, performance: impl FnOnce() -> Option<usize>) -> usi
 
 /// The machine's performance cores:
 /// - on Apple silicon via `hw.perflevel0.physicalcpu`
-/// - on Linux by comparing max frequencies in `/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq`
+/// - on Linux and Android by comparing max frequencies in `/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq`
 ///   (Intel Alder Lake, Raptor Lake, Meteor Lake, big.LITTLE ARM)
 #[cfg(target_vendor = "apple")]
 fn performance_cores() -> Option<usize> {
@@ -233,7 +233,7 @@ fn performance_cores() -> Option<usize> {
     (read == 0 && count > 0).then_some(count as usize)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn performance_cores() -> Option<usize> {
     // Read max frequencies across CPUs from sysfs
     let mut max_freq = 0u64;
@@ -270,7 +270,7 @@ fn performance_cores() -> Option<usize> {
     None
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
 fn performance_cores() -> Option<usize> {
     None
 }

@@ -18,6 +18,7 @@ use std::sync::Mutex;
 const TRIGGER_PRESS_THRESHOLD: f32 = 0.5;
 const TRIGGER_RELEASE_THRESHOLD: f32 = 0.35;
 const GRIP_SHIFT_THRESHOLD: f32 = 0.5;
+const GRIP_RELEASE_THRESHOLD: f32 = 0.30;
 
 fn to_vec3(v: [f32; 3]) -> Vec3 {
     Vec3::from_array(v)
@@ -57,9 +58,12 @@ struct WristState {
     hovered_slot: Option<u16>,
     hovered_qa: Option<usize>,
     press_owner: Option<PressOwner>,
-    /// Holds capture after a press ends via ray-exit/tracking-loss until trigger/primary released.
+    /// Holds capture after a press ends via ray-exit/tracking-loss until trigger/primary/secondary released.
     release_neutral_guard: bool,
     release_guard_hand: Option<usize>,
+    /// Holds grip capture & hotbar-wheel suppression after grip was used as Shift on the wrist
+    /// watch until that hand releases grip <= `GRIP_RELEASE_THRESHOLD` (even after ray exit or hide).
+    grip_shift_guard: [bool; 2],
     carried_owner: Option<usize>,
     carried_present: bool,
     prev_trigger_down: [bool; 2],
@@ -98,7 +102,7 @@ fn pointer_capture() -> VrCapturedButtons {
         trigger: true,
         grip: true,
         primary: true,
-        secondary: false,
+        secondary: true,
         stick_click: false,
         suppress_swing: true,
         suppress_touch: true,
@@ -156,20 +160,31 @@ impl WristInventoryHook {
         }
         let guard_idx = st.release_guard_hand.unwrap_or(fallback_hand).min(1);
         let btn = input.buttons[guard_idx];
-        if btn.trigger <= TRIGGER_RELEASE_THRESHOLD && !btn.primary {
+        if btn.trigger <= TRIGGER_RELEASE_THRESHOLD && !btn.primary && !btn.secondary {
             st.release_neutral_guard = false;
             st.release_guard_hand = None;
         } else {
-            out.captured_buttons[guard_idx] = VrCapturedButtons {
-                trigger: true,
-                grip: false,
-                primary: true,
-                secondary: false,
-                stick_click: false,
-                suppress_swing: true,
-                suppress_touch: true,
-                suppress_hotbar_wheel: true,
-            };
+            let cap = &mut out.captured_buttons[guard_idx];
+            cap.trigger = true;
+            cap.primary = true;
+            cap.secondary = true;
+            cap.suppress_swing = true;
+            cap.suppress_touch = true;
+            cap.suppress_hotbar_wheel = true;
+        }
+    }
+
+    fn apply_grip_guard(st: &mut WristState, input: &VrFrameInput, out: &mut VrFrameOutput) {
+        for h in 0..2 {
+            if !st.grip_shift_guard[h] {
+                continue;
+            }
+            if input.buttons[h].grip <= GRIP_RELEASE_THRESHOLD {
+                st.grip_shift_guard[h] = false;
+            } else {
+                out.captured_buttons[h].grip = true;
+                out.captured_buttons[h].suppress_hotbar_wheel = true;
+            }
         }
     }
 }
@@ -201,6 +216,7 @@ impl VrHook for WristInventoryHook {
             st.clear_surface();
             st.release_neutral_guard = false;
             st.release_guard_hand = None;
+            Self::apply_grip_guard(&mut st, input, out);
             st.update_prev_buttons(input);
             return;
         }
@@ -216,13 +232,14 @@ impl VrHook for WristInventoryHook {
             if let Some(press) = st.press_owner.take() {
                 out.actions.push(VrAction::InventoryCancelDrag);
                 let btn = input.buttons[press.hand_idx.min(1)];
-                if btn.trigger > TRIGGER_RELEASE_THRESHOLD || btn.primary {
+                if btn.trigger > TRIGGER_RELEASE_THRESHOLD || btn.primary || btn.secondary {
                     st.release_neutral_guard = true;
                     st.release_guard_hand = Some(press.hand_idx);
                     Self::apply_release_guard(&mut st, input, out, pointer_idx);
                 }
             }
             st.clear_surface();
+            Self::apply_grip_guard(&mut st, input, out);
             st.update_prev_buttons(input);
             return;
         };
@@ -291,6 +308,7 @@ impl VrHook for WristInventoryHook {
             }
             st.clear_pointer();
             st.carried_present = false;
+            Self::apply_grip_guard(&mut st, input, out);
             st.update_prev_buttons(input);
             return;
         }
@@ -347,7 +365,7 @@ impl VrHook for WristInventoryHook {
         {
             out.actions.push(VrAction::InventoryCancelDrag);
             let btn = input.buttons[press.hand_idx.min(1)];
-            if btn.trigger > TRIGGER_RELEASE_THRESHOLD || btn.primary {
+            if btn.trigger > TRIGGER_RELEASE_THRESHOLD || btn.primary || btn.secondary {
                 st.release_neutral_guard = true;
                 st.release_guard_hand = Some(press.hand_idx);
                 Self::apply_release_guard(&mut st, input, out, pointer_idx);
@@ -367,10 +385,21 @@ impl VrHook for WristInventoryHook {
         }
         if pointer_active {
             out.captured_buttons[pointer_idx] = pointer_capture();
+        }
+        if pointer_active || in_canvas {
+            out.captured_buttons[pointer_idx].grip = true;
+            out.captured_buttons[pointer_idx].suppress_hotbar_wheel = true;
             if input.buttons[wrist_idx].grip > GRIP_SHIFT_THRESHOLD {
                 out.captured_buttons[wrist_idx].grip = true;
+                out.captured_buttons[wrist_idx].suppress_hotbar_wheel = true;
+            }
+            for h in 0..2 {
+                if input.buttons[h].grip > GRIP_SHIFT_THRESHOLD {
+                    st.grip_shift_guard[h] = true;
+                }
             }
         }
+        Self::apply_grip_guard(&mut st, input, out);
 
         let pointer_btn = input.buttons[pointer_idx];
         let trigger_down = pointer_btn.trigger > TRIGGER_PRESS_THRESHOLD;
@@ -620,5 +649,267 @@ impl VrHook for TeleportBindHook {
         {
             out.force_teleport_aim = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_hooks::vr::{VrHandButtons, VrHudStats};
+
+    fn wristwatch_aim_rot() -> Quat {
+        Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2)
+            * Quat::from_rotation_z(std::f32::consts::PI)
+    }
+
+    fn aim_at_gui(
+        panel_pos: Vec3,
+        panel_rot: Quat,
+        width: f32,
+        height: f32,
+        gx: f32,
+        gy: f32,
+        origin: Vec3,
+    ) -> VrPose {
+        let local_x = (gx / layout::LOGICAL_W - 0.5) * width;
+        let local_y = (0.5 - gy / layout::LOGICAL_H) * height;
+        let target = panel_pos + panel_rot * Vec3::new(local_x, local_y, 0.0);
+        let dir = (target - origin).normalize();
+        VrPose {
+            pos: origin.to_array(),
+            rot: Quat::from_rotation_arc(Vec3::NEG_Z, dir).to_array(),
+        }
+    }
+
+    fn test_frame(
+        time_ms: u64,
+        head_rot: Quat,
+        off_pose: Option<VrPose>,
+        main_pose: Option<VrPose>,
+        buttons: [VrHandButtons; 2],
+    ) -> VrFrameInput {
+        VrFrameInput {
+            time_ms,
+            world_scale: 1.0,
+            left_handed: false,
+            head: VrPose {
+                pos: [0.0, 1.6, 0.0],
+                rot: head_rot.to_array(),
+            },
+            aim: [main_pose, off_pose],
+            grip: [None, None],
+            room_rest: [0.0, 1.6, 0.0],
+            buttons,
+            playing: true,
+            external_screen_open: false,
+            is_creative: false,
+            spectator: false,
+            selected_hotbar: 0,
+            carried_present: false,
+            craft_grid_non_empty: false,
+            teleport_button_held: false,
+            hud_stats: VrHudStats::default(),
+        }
+    }
+
+    fn open_hook() -> (WristInventoryHook, Vec3, Quat, f32, f32, VrPose, Quat) {
+        let cfg = VisorEssentialsConfig::default();
+        let hook = WristInventoryHook::new(cfg.clone());
+        let off_pos = Vec3::new(-0.15, 1.25, -0.45);
+        let off_rot = wristwatch_aim_rot();
+        let off_pose = VrPose {
+            pos: off_pos.to_array(),
+            rot: off_rot.to_array(),
+        };
+        let (panel_pos, panel_rot) = compose_wrist_pose(off_pos, off_rot, cfg.left_pose);
+        let (w, h) = layout::quad_size_room(cfg.left_pose.scale);
+        let head_dir = (panel_pos - Vec3::new(0.0, 1.6, 0.0)).normalize();
+        let head_rot = Quat::from_rotation_arc(Vec3::NEG_Z, head_dir);
+
+        let mut out = VrFrameOutput::default();
+        hook.on_vr_frame(
+            &test_frame(0, head_rot, Some(off_pose), None, [VrHandButtons::default(); 2]),
+            &mut out,
+        );
+        let mut out = VrFrameOutput::default();
+        hook.on_vr_frame(
+            &test_frame(
+                160,
+                head_rot,
+                Some(off_pose),
+                None,
+                [VrHandButtons::default(); 2],
+            ),
+            &mut out,
+        );
+        assert!(out.wrist_overlay.is_some());
+        (hook, panel_pos, panel_rot, w, h, off_pose, head_rot)
+    }
+
+    #[test]
+    fn pointer_capture_masks_secondary_build_button_on_wrist_watch() {
+        let (hook, panel_pos, panel_rot, w, h, off_pose, head_rot) = open_hook();
+        let slot = layout::SLOTS[0];
+        let main_pose = aim_at_gui(
+            panel_pos,
+            panel_rot,
+            w,
+            h,
+            layout::LEFT_POS + slot.x + 8.0,
+            layout::TOP_POS + slot.y + 8.0,
+            Vec3::new(0.25, 1.25, -0.2),
+        );
+        let mut out = VrFrameOutput::default();
+        let mut buttons = [VrHandButtons::default(); 2];
+        buttons[0].secondary = true;
+        hook.on_vr_frame(
+            &test_frame(200, head_rot, Some(off_pose), Some(main_pose), buttons),
+            &mut out,
+        );
+        assert!(out.captured_buttons[0].secondary);
+        assert!(out.captured_buttons[0].trigger);
+        assert!(out.captured_buttons[0].primary);
+        assert!(out.captured_buttons[0].grip);
+    }
+
+    #[test]
+    fn grip_shift_guard_keeps_grip_captured_across_margin_ray_exit_and_hide_until_released() {
+        let (hook, panel_pos, panel_rot, w, h, off_pose, head_rot) = open_hook();
+        let origin = Vec3::new(0.25, 1.25, -0.2);
+        let slot = layout::SLOTS[0];
+        let on_slot = aim_at_gui(
+            panel_pos,
+            panel_rot,
+            w,
+            h,
+            layout::LEFT_POS + slot.x + 8.0,
+            layout::TOP_POS + slot.y + 8.0,
+            origin,
+        );
+        // Transparent margin inside canvas (top-left corner of logical canvas, outside content).
+        let on_margin = aim_at_gui(panel_pos, panel_rot, w, h, 2.0, 2.0, origin);
+        // Pointing completely away from the wrist watch.
+        let away = VrPose {
+            pos: origin.to_array(),
+            rot: Quat::from_rotation_y(std::f32::consts::PI).to_array(),
+        };
+
+        let mut grip_held = [VrHandButtons::default(); 2];
+        grip_held[0].grip = 0.85;
+
+        // 1. Point at slot while holding Right Grip -> arms grip_shift_guard.
+        let mut out = VrFrameOutput::default();
+        hook.on_vr_frame(
+            &test_frame(200, head_rot, Some(off_pose), Some(on_slot), grip_held),
+            &mut out,
+        );
+        assert!(out.captured_buttons[0].grip);
+        assert!(out.captured_buttons[0].suppress_hotbar_wheel);
+
+        // 2. Sweep onto transparent canvas margin while still holding Right Grip -> stays captured.
+        let mut out = VrFrameOutput::default();
+        hook.on_vr_frame(
+            &test_frame(240, head_rot, Some(off_pose), Some(on_margin), grip_held),
+            &mut out,
+        );
+        assert!(out.captured_buttons[0].grip);
+        assert!(out.captured_buttons[0].suppress_hotbar_wheel);
+
+        // 3. Sweep completely off the wrist watch while still holding Right Grip (0.45 > 0.30).
+        let mut grip_mid = [VrHandButtons::default(); 2];
+        grip_mid[0].grip = 0.45;
+        let mut out = VrFrameOutput::default();
+        hook.on_vr_frame(
+            &test_frame(280, head_rot, Some(off_pose), Some(away), grip_mid),
+            &mut out,
+        );
+        assert!(out.captured_buttons[0].grip);
+        assert!(out.captured_buttons[0].suppress_hotbar_wheel);
+
+        // 4. Lower wrist / look away until overlay hides (`!now_visible`) while still holding grip.
+        let away_head = Quat::from_rotation_y(std::f32::consts::PI);
+        let mut out = VrFrameOutput::default();
+        hook.on_vr_frame(
+            &test_frame(400, away_head, Some(off_pose), Some(away), grip_mid),
+            &mut out,
+        );
+        let mut out = VrFrameOutput::default();
+        hook.on_vr_frame(
+            &test_frame(1200, away_head, Some(off_pose), Some(away), grip_mid),
+            &mut out,
+        );
+        assert!(out.wrist_overlay.is_none());
+        assert!(out.captured_buttons[0].grip);
+        assert!(out.captured_buttons[0].suppress_hotbar_wheel);
+
+        // 5. Lose wrist tracking while still holding grip -> still captured.
+        let mut out = VrFrameOutput::default();
+        hook.on_vr_frame(
+            &test_frame(1250, away_head, None, Some(away), grip_mid),
+            &mut out,
+        );
+        assert!(out.captured_buttons[0].grip);
+        assert!(out.captured_buttons[0].suppress_hotbar_wheel);
+
+        // 6. Release grip below GRIP_RELEASE_THRESHOLD (0.30) -> guard clears.
+        let mut grip_rested = [VrHandButtons::default(); 2];
+        grip_rested[0].grip = 0.20;
+        let mut out = VrFrameOutput::default();
+        hook.on_vr_frame(
+            &test_frame(1300, away_head, None, Some(away), grip_rested),
+            &mut out,
+        );
+        assert!(!out.captured_buttons[0].grip);
+        assert!(!out.captured_buttons[0].suppress_hotbar_wheel);
+
+        // 7. Fresh squeeze outside wrist watch is uncaptured (opens hotbar wheel normally).
+        let mut out = VrFrameOutput::default();
+        hook.on_vr_frame(
+            &test_frame(1350, away_head, None, Some(away), grip_held),
+            &mut out,
+        );
+        assert!(!out.captured_buttons[0].grip);
+        assert!(!out.captured_buttons[0].suppress_hotbar_wheel);
+    }
+
+    #[test]
+    fn release_guard_masks_secondary_after_tracking_loss_until_released() {
+        let (hook, panel_pos, panel_rot, w, h, off_pose, head_rot) = open_hook();
+        let slot = layout::SLOTS[0];
+        let main_pose = aim_at_gui(
+            panel_pos,
+            panel_rot,
+            w,
+            h,
+            layout::LEFT_POS + slot.x + 8.0,
+            layout::TOP_POS + slot.y + 8.0,
+            Vec3::new(0.25, 1.25, -0.2),
+        );
+        let mut btns = [VrHandButtons::default(); 2];
+        btns[0].trigger = 0.9;
+        btns[0].secondary = true;
+        let mut out = VrFrameOutput::default();
+        hook.on_vr_frame(
+            &test_frame(200, head_rot, Some(off_pose), Some(main_pose), btns),
+            &mut out,
+        );
+
+        // Wrist tracking lost while trigger released but secondary still held -> guard keeps secondary masked.
+        btns[0].trigger = 0.0;
+        let mut out = VrFrameOutput::default();
+        hook.on_vr_frame(
+            &test_frame(240, head_rot, None, Some(main_pose), btns),
+            &mut out,
+        );
+        assert!(out.captured_buttons[0].secondary);
+
+        // Releasing secondary clears the release guard.
+        btns[0].secondary = false;
+        let mut out = VrFrameOutput::default();
+        hook.on_vr_frame(
+            &test_frame(280, head_rot, None, Some(main_pose), btns),
+            &mut out,
+        );
+        assert!(!out.captured_buttons[0].secondary);
     }
 }

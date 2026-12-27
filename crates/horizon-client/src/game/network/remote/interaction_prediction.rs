@@ -193,6 +193,14 @@ impl Game<'_> {
         self.with_player_block_edit(|g| g.remote_use_item_on_inner(hand))
     }
     fn remote_use_item_on_inner(&mut self, hand: Hand) -> bool {
+        // ImmersiveMC (`vr_immersive`): a slot or a supported block may take the use; the
+        // offhand hook closes an active station instead of stacking a vanilla window on top.
+        if hand == Hand::Main && self.vr_immersive_use_hook().unwrap_or(false) {
+            return true;
+        }
+        if hand == Hand::Off && self.vr_immersive_offhand_use_hook() {
+            return true;
+        }
         let held = self.with_hand(hand, |g| g.held().cloned());
         let held_block = held
             .as_ref()

@@ -685,6 +685,10 @@ impl Game<'_> {
         if self.clicks.destroying.active || self.hands_busy() {
             return Ok(());
         }
+        // ImmersiveMC (`vr_immersive`): a slot or a supported block may take the use.
+        if self.vr_immersive_use_hook()? {
+            return Ok(());
+        }
         let before = [
             self.stack_in(self.selected).cloned(),
             self.offhand_item().cloned(),

@@ -140,11 +140,13 @@ impl Game<'_> {
             settings.enum_name(key).ends_with("_GRIP")
                 && horizon_client_input::vr_bindings::hand(&settings, key).is_some_and(|h| taken[h])
         };
+        let bag_grip = [self.vr_bag_takes_grip(0), self.vr_bag_takes_grip(1)];
         let pressed: [bool; 2] = std::array::from_fn(|h| {
             pressed[h]
                 && hands[h].is_some()
                 && !on_taken_grip(keys[h])
                 && !captured[h].suppress_hotbar_wheel
+                && !bag_grip[h]
         });
         if !in_world {
             self.visor.hotbar.clear();

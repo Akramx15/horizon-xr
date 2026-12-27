@@ -258,6 +258,7 @@ impl Game<'_> {
     /// Horizon's own screens (a mod's, the HUD editor, Studio, the emote wheel)
     /// close as a Java mod's screen would; the HUD editor keeps its layout.
     pub(super) fn remote_client_side_close_container(&mut self) {
+        let _ = crate::game::vr_immersive::vr_lectern_closed();
         self.remote_close_local();
         let before = self.screen;
         let overlay = self.screen_over_playing() || self.ui.chat_screen.is_some();

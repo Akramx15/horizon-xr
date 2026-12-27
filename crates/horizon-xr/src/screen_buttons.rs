@@ -49,15 +49,15 @@ impl ScreenButtons {
 /// pad reads as down is not let go yet.
 const RESTED: f32 = 0.1;
 
-/// The presses that were a screen's: the triggers and face buttons that were down as it closed
-/// (physical left and right). The sticks and the grips click nothing on a screen, and a sneak held
-/// through it goes on, as the keys vanilla finds held when it takes the mouse back
-/// (`KeyMapping.setAll`).
+/// The presses that were a screen's: the triggers, face buttons and grips that were down as it
+/// closed (physical left and right). The grips act as Shift/bumpers on screens and must not pop
+/// the hotbar wheel on frame 1 of play; stick click (sneak) held through a screen goes on, as
+/// the keys vanilla finds held when it takes the mouse back (`KeyMapping.setAll`).
 #[derive(Debug)]
 pub struct PlayButtons {
     open: bool,
-    /// Trigger, lower and upper face button.
-    held: [[bool; 3]; 2],
+    /// Trigger, lower face button, upper face button, and grip.
+    held: [[bool; 4]; 2],
 }
 
 /// The title is a screen, and so is the system's menu, which had the input until it comes back.
@@ -65,7 +65,7 @@ impl Default for PlayButtons {
     fn default() -> Self {
         Self {
             open: true,
-            held: [[false; 3]; 2],
+            held: [[false; 4]; 2],
         }
     }
 }
@@ -82,16 +82,20 @@ impl PlayButtons {
                 buttons.trigger >= RESTED,
                 buttons.primary,
                 buttons.secondary,
+                buttons.grip >= RESTED,
             ];
             for (held, now) in held.iter_mut().zip(now) {
                 *held = !open && (closed || *held) && now;
             }
-            let [trigger, primary, secondary] = *held;
+            let [trigger, primary, secondary, grip] = *held;
             if trigger {
                 buttons.trigger = 0.0;
             }
             buttons.primary &= !primary;
             buttons.secondary &= !secondary;
+            if grip {
+                buttons.grip = 0.0;
+            }
             buttons
         })
     }
@@ -131,7 +135,8 @@ mod tests {
             buttons.update(false, [pull(1.0), pull(1.0)]),
             [pull(1.0), idle]
         );
-        // So do the face buttons (A uses, Y closed the screen); a sneak held through it goes on.
+        // So do the face buttons and grips (A uses, Y closed the screen, Right Grip acted as Shift);
+        // a sneak (stick click) held through it goes on.
         let all = HandButtons {
             primary: true,
             secondary: true,
@@ -142,10 +147,17 @@ mod tests {
         let kept = HandButtons {
             primary: false,
             secondary: false,
+            grip: 0.0,
             ..all
         };
         buttons.update(true, [all; 2]);
         assert_eq!(buttons.update(false, [all; 2]), [kept; 2]);
+        // Slow grip release stays masked until below RESTED (0.1).
+        let mid_grip = HandButtons {
+            grip: 0.25,
+            ..idle
+        };
+        assert_eq!(buttons.update(false, [mid_grip; 2]), [idle; 2]);
         buttons.update(false, [idle; 2]);
         assert_eq!(buttons.update(false, [all; 2]), [all; 2]);
     }

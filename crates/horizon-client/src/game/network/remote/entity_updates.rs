@@ -259,15 +259,46 @@ impl Game<'_> {
                 position
             };
         }
-        self.yaw = yaw;
-        self.pitch = pitch;
-        // setValuesFromPositionPacket: setOldPosAndRot gives xRotO the same
-        // change, so a relative pitch keeps the model's ease and an absolute
-        // one snaps it.
-        if let Some(m) = self.player_model.as_mut() {
-            m.previous_head_pitch =
-                position_packet_pitch(m.previous_head_pitch, p.pitch, relative_pitch);
-            m.head_pitch = pitch;
+        let pos_d = glam::DVec3::new(position.x, position.y, position.z);
+        let preserve_vr_look = if horizon_client::headset::active() {
+            let matched = match self.pad.headset.vr.pending_vr_teleport {
+                Some((target, at))
+                    if at.elapsed() <= std::time::Duration::from_millis(1500)
+                        && pos_d.distance_squared(target) < 4.0 =>
+                {
+                    self.pad.headset.vr.pending_vr_teleport = None;
+                    true
+                }
+                Some((_, at)) if at.elapsed() > std::time::Duration::from_millis(1500) => {
+                    self.pad.headset.vr.pending_vr_teleport = None;
+                    false
+                }
+                _ => false,
+            };
+            if p.relatives & rel::Y_ROT == 0 {
+                if !matched {
+                    // Server set an absolute yaw (HEAD space): reset `head_yaw` so `head_look`
+                    // aligns `body = yaw - head[0]` instead of `yaw - aim[0]`.
+                    self.pad.headset.head_yaw = None;
+                }
+                matched
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !preserve_vr_look {
+            self.yaw = yaw;
+            self.pitch = pitch;
+            // setValuesFromPositionPacket: setOldPosAndRot gives xRotO the same
+            // change, so a relative pitch keeps the model's ease and an absolute
+            // one snaps it.
+            if let Some(m) = self.player_model.as_mut() {
+                m.previous_head_pitch =
+                    position_packet_pitch(m.previous_head_pitch, p.pitch, relative_pitch);
+                m.head_pitch = pitch;
+            }
         }
         if let Some(id) = self.remote.as_mut().and_then(|r| r.ghast_dismount.take()) {
             self.place_ghast_under(id, position);

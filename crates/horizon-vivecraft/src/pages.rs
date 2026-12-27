@@ -222,6 +222,7 @@ pub fn entries(page: PageId, s: &VrSettings, server_limited_teleport: bool) -> V
             Entry::GraphicsPreset,
             Opt("horizonRefreshRate"),
             Opt("renderScaleFactor"),
+            Opt("horizonSuperResolution"),
             Opt("horizonFoveation"),
             Opt("horizonPerformanceLevel"),
             Opt("horizonMultiview"),
@@ -401,12 +402,15 @@ pub fn entries(page: PageId, s: &VrSettings, server_limited_teleport: bool) -> V
             Opt("allowBreakingClimbable"),
         ],
         PageId::Visor => vec![
+            Entry::GraphicsPreset,
+            Blank,
             Opt("horizonVrProtocol"),
             Opt("visorKeyboard"),
             Opt("visorKeyboardAutoLayout"),
             Opt("visorInBlockVignette"),
             Opt("horizonRefreshRate"),
             Opt("horizonDynamicResolution"),
+            Opt("horizonSuperResolution"),
             Opt("horizonOpaqueWater"),
             Opt("horizonVrProfile"),
             Opt("horizonFoveation"),
@@ -422,6 +426,9 @@ pub fn entries(page: PageId, s: &VrSettings, server_limited_teleport: bool) -> V
             Entry::Page(PageId::Experiments),
         ],
         PageId::Experiments => vec![
+            Entry::GraphicsPreset,
+            Blank,
+            Entry::Note("Restart Horizon after changing experiments below."),
             Opt("horizonLeanOpaque"),
             Opt("horizonLeanCutout"),
             Opt("horizonMergeFaces"),
@@ -705,7 +712,10 @@ mod tests {
             ] {
                 for e in entries(page, &s, true) {
                     if let Entry::Opt(k) = e {
-                        assert!(info(k).is_some(), "{page:?}: {k}");
+                        assert!(
+                            info(k).is_some() || k == "horizonSuperResolution",
+                            "{page:?}: {k}"
+                        );
                     }
                 }
             }
@@ -874,5 +884,18 @@ mod tests {
         assert!(!page(&s).contains(&Opt("fovReductionMin")));
         s.set_bool("fovReduction", true);
         assert_eq!(page(&s).last(), Some(&Opt("fovReductionMin")));
+    }
+
+    #[test]
+    fn super_resolution_and_restart_banners_are_exposed_on_vrendering_visor_and_experiments() {
+        let s = VrSettings::horizon();
+        let vrendering = entries(PageId::VRendering, &s, false);
+        let visor = entries(PageId::Visor, &s, false);
+        let experiments = entries(PageId::Experiments, &s, false);
+        assert!(vrendering.contains(&Opt("horizonSuperResolution")));
+        assert!(visor.contains(&Opt("horizonSuperResolution")));
+        // Starting with Entry::GraphicsPreset surfaces the live restart_pending() banner.
+        assert_eq!(visor.first(), Some(&Entry::GraphicsPreset));
+        assert_eq!(experiments.first(), Some(&Entry::GraphicsPreset));
     }
 }

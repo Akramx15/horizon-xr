@@ -928,7 +928,9 @@ impl H {
             // the saved value waits.
             H::GpuCulling => labelled(
                 "GPU Culling",
-                if crate::graphics::gpu_culling_offer().reason().is_none() {
+                if !horizon_client_input::headset::active()
+                    && crate::graphics::gpu_culling_offer().reason().is_none()
+                {
                     g.gpu_culling.label()
                 } else {
                     GpuCullingMode::Off.label()
@@ -972,7 +974,13 @@ impl H {
             H::Weather => labelled("Weather", on_off(g.weather)),
             H::AnimatedTextures => labelled("Animated Textures", on_off(g.animated_textures)),
             H::DitherCutoutMips => labelled("Distant Plant Dither", on_off(g.dither_cutout_mips)),
+            H::PresentMode if horizon_client_input::headset::active() => {
+                labelled("Present Mode", "Headset")
+            }
             H::PresentMode => labelled("Present Mode", g.present_mode.label()),
+            H::Pacing if horizon_client_input::headset::active() => {
+                labelled("Frame Pacing", "Headset")
+            }
             H::Pacing => labelled(
                 "Frame Pacing",
                 match g.pacing {
@@ -993,7 +1001,13 @@ impl H {
                     .round() as u32,
             ),
             H::ResolutionScale => labelled_percent("Resolution Scale", g.resolution_scale),
-            H::DynamicResolution => labelled("Dynamic Resolution", on_off(g.dynamic_resolution)),
+            H::DynamicResolution => labelled(
+                "Dynamic Resolution",
+                on_off(g.dynamic_resolution && !horizon_client_input::headset::active()),
+            ),
+            H::TargetFps if horizon_client_input::headset::active() => {
+                labelled("Target FPS", "VR Settings")
+            }
             H::TargetFps => labelled("Target FPS", g.target_fps),
             H::Antialiasing => labelled(
                 "Anti-aliasing",
@@ -1038,7 +1052,10 @@ impl H {
                     HdrLook::Vanilla => lang::get_or("horizon.hdr.look.vanilla", "Vanilla"),
                 }),
             ),
-            H::BatteryMode => labelled("Battery Mode", on_off(g.battery)),
+            H::BatteryMode => labelled(
+                "Battery Mode",
+                on_off(g.battery && !horizon_client_input::headset::active()),
+            ),
             H::ShadowCache => labelled("Shadow Cache", on_off(g.shadow_cache)),
             H::RayTracing => labelled("Ray Tracing", g.ray_tracing.label()),
             // A press across the row, as Calibrate...: the list it opens shows the pick.
@@ -1232,8 +1249,41 @@ impl Item {
     /// world, and UI Brightness nothing to change where HDR output shows a `shaders/` pack's
     /// picture, the HUD in it, at paper white.
     pub(crate) fn blocked(self, s: &Settings, out: &EffectiveOutput) -> Option<&'static str> {
+        self.blocked_for(s, out, horizon_client_input::headset::active())
+    }
+    fn blocked_for(
+        self,
+        s: &Settings,
+        out: &EffectiveOutput,
+        vr_active: bool,
+    ) -> Option<&'static str> {
         if !self.available() {
             return Some("This feature is not yet available in Horizon.");
+        }
+        if vr_active {
+            match self {
+                Item::Horizon(H::GpuCulling) => {
+                    return Some("Not used in VR. Use VR Settings > Occlusion Culling.");
+                }
+                Item::Horizon(H::DynamicResolution | H::TargetFps) => {
+                    return Some("Not used in VR. Use VR Settings > Visor > Dynamic Resolution.");
+                }
+                Item::Horizon(H::Pacing | H::PresentMode | H::BatteryMode)
+                | Item::Vanilla(Opt::Vsync | Opt::MaxFps | Opt::InactivityFps) => {
+                    return Some(
+                        "Not used in VR. Frame rate and pacing are controlled in VR Settings.",
+                    );
+                }
+                Item::Vanilla(
+                    Opt::Fullscreen | Opt::ExclusiveFullscreen | Opt::ExclusiveMode,
+                ) => {
+                    return Some("Desktop display only; not used in VR.");
+                }
+                Item::Vanilla(Opt::Fov | Opt::FovEffects | Opt::ViewBobbing | Opt::MenuBlur) => {
+                    return Some("Not used in VR.");
+                }
+                _ => {}
+            }
         }
         match self {
             Item::Horizon(
@@ -1329,17 +1379,25 @@ impl Item {
             Item::Horizon(H::Fog) => g.fog,
             Item::Horizon(H::Weather) => g.weather,
             Item::Horizon(H::AnimatedTextures) => g.animated_textures,
-            Item::Horizon(H::DynamicResolution) => g.dynamic_resolution,
+            Item::Horizon(H::DynamicResolution) => {
+                g.dynamic_resolution && !horizon_client_input::headset::active()
+            }
             Item::Horizon(H::DitherCutoutMips) => g.dither_cutout_mips,
-            Item::Horizon(H::BatteryMode) => g.battery,
+            Item::Horizon(H::BatteryMode) => {
+                g.battery && !horizon_client_input::headset::active()
+            }
             Item::Horizon(H::ShadowCache) => g.shadow_cache,
             Item::Horizon(H::TranslucentBatching) => {
                 g.translucent_batching && crate::graphics::translucent_batching_offered()
             }
-            Item::Vanilla(Opt::Vsync) => s.vsync,
+            Item::Vanilla(Opt::Vsync) => s.vsync && !horizon_client_input::headset::active(),
             Item::Extra(e) => return e.switch(&s.extras),
-            Item::Vanilla(Opt::Fullscreen) => s.fullscreen,
-            Item::Vanilla(Opt::ExclusiveFullscreen) => s.file.bool("exclusiveFullscreen"),
+            Item::Vanilla(Opt::Fullscreen) => {
+                s.fullscreen && !horizon_client_input::headset::active()
+            }
+            Item::Vanilla(Opt::ExclusiveFullscreen) => {
+                s.file.bool("exclusiveFullscreen") && !horizon_client_input::headset::active()
+            }
             Item::Vanilla(Opt::SmoothLighting) => s.smooth_lighting,
             Item::Vanilla(Opt::EntityShadows) => s.entity_shadows,
             Item::Vanilla(Opt::Vignette) => s.vignette,
@@ -1357,6 +1415,7 @@ impl Item {
         }
     }
     pub fn label(self, s: &Settings, out: &EffectiveOutput) -> Text {
+        let vr = horizon_client_input::headset::active();
         match self {
             // Far terrain renames the row; its value stays vanilla's `options.chunks`.
             Item::Vanilla(Opt::RenderDistance) if s.horizon.lod_distance > 0 => {
@@ -1365,6 +1424,38 @@ impl Item {
                     Text::tr("options.chunks", &[&s.render_distance]),
                 )
             }
+            Item::Vanilla(Opt::Vsync) if vr => Text::option_name_value(
+                Text::translate("options.vsync", &[]),
+                Text::translate("options.off", &[]),
+            ),
+            Item::Vanilla(Opt::MaxFps) if vr => Text::option_name_value(
+                Text::translate("options.framerateLimit", &[]),
+                Text::literal("Headset"),
+            ),
+            Item::Vanilla(Opt::InactivityFps) if vr => Text::option_name_value(
+                Text::translate("options.inactivityFpsLimit", &[]),
+                Text::literal("Headset"),
+            ),
+            Item::Vanilla(Opt::Fullscreen) if vr => Text::option_name_value(
+                Text::translate("options.fullscreen", &[]),
+                Text::translate("options.off", &[]),
+            ),
+            Item::Vanilla(Opt::MenuBlur) if vr => Text::option_name_value(
+                Text::translate("options.accessibility.menu_background_blurriness", &[]),
+                Text::translate("options.off", &[]),
+            ),
+            Item::Vanilla(Opt::FovEffects) if vr => Text::option_name_value(
+                Text::translate("options.fovEffectScale", &[]),
+                Text::translate("options.off", &[]),
+            ),
+            Item::Vanilla(Opt::Fov) if vr => Text::option_name_value(
+                Text::translate("options.fov", &[]),
+                Text::literal("Headset"),
+            ),
+            Item::Vanilla(Opt::ViewBobbing) if vr => Text::option_name_value(
+                Text::translate("options.viewBobbing", &[]),
+                Text::translate("options.off", &[]),
+            ),
             Item::Vanilla(o) => o.label(s),
             Item::Horizon(h) => h.label(s, out),
             Item::Extra(e) => Text::option_name_value(
@@ -1593,6 +1684,7 @@ impl Screen for GraphicsScreen {
             self.output,
             g::translucent_batching_offered(),
             g::gpu_culling_offer(),
+            horizon_client_input::headset::active(),
             // What the OS reports, not whether it reports something: a reason that changes without a
             // moment of nothing (the saver, then the CPU's heat) has to rebuild the sheets too.
             os_limit(),
@@ -3222,6 +3314,41 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    #[test]
+    fn desktop_only_and_vr_incompatible_rows_are_blocked_while_headset_is_active() {
+        let s = Settings::default();
+        for item in [
+            Item::Horizon(H::GpuCulling),
+            Item::Horizon(H::DynamicResolution),
+            Item::Horizon(H::TargetFps),
+            Item::Horizon(H::Pacing),
+            Item::Horizon(H::PresentMode),
+            Item::Horizon(H::BatteryMode),
+            Item::Vanilla(Opt::Vsync),
+            Item::Vanilla(Opt::MaxFps),
+            Item::Vanilla(Opt::InactivityFps),
+            Item::Vanilla(Opt::Fullscreen),
+            Item::Vanilla(Opt::ExclusiveFullscreen),
+            Item::Vanilla(Opt::ExclusiveMode),
+            Item::Vanilla(Opt::Fov),
+            Item::Vanilla(Opt::FovEffects),
+            Item::Vanilla(Opt::ViewBobbing),
+            Item::Vanilla(Opt::MenuBlur),
+        ] {
+            let reason = item.blocked_for(&s, &NONE, true);
+            assert!(reason.is_some(), "{item:?} should be blocked in VR");
+        }
+        assert!(
+            Item::Horizon(H::DynamicResolution)
+                .blocked_for(&s, &NONE, true)
+                .unwrap()
+                .contains("VR Settings")
+        );
+        // Active VR-safe rows stay unblocked in VR.
+        assert_eq!(Item::Horizon(H::LodDistance).blocked_for(&s, &NONE, true), None);
+        assert_eq!(Item::Horizon(H::CaveCulling).blocked_for(&s, &NONE, true), None);
     }
 }
 

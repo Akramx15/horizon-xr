@@ -1078,7 +1078,7 @@ impl Game<'_> {
         }
     }
     /// `EnchantmentMenu.clickMenuButton`.
-    fn click_enchant(&mut self, button: usize) {
+    pub(super) fn click_enchant(&mut self, button: usize) {
         let Some(s) = self.station.as_ref() else {
             return;
         };

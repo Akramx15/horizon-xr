@@ -1663,6 +1663,9 @@ struct Game<'a> {
     /// A rotation-only write (`/rotate`, `Entity.forceSetRotation`) to the player of this
     /// turn: `leave_guest` sends it as `ClientboundPlayerRotationPacket`, not a teleport.
     rotation_forced: bool,
+    /// A position-only VR teleport (`Action::Teleport`): `leave_guest` sends
+    /// `Y_ROT | X_ROT` relative flags so the client's look angles stay untouched.
+    teleport_keep_rotation: bool,
     /// The mount the last `position_rider` put the player on, to tell the tick
     /// a seat is taken (`Entity.moveTo`, no camera sweep) from the ones that
     /// follow it (`positionRider`, interpolated as usual).
@@ -5233,7 +5236,6 @@ impl Game<'_> {
                 let vr = horizon_client::headset::settings();
                 if horizon_client::headset::active()
                     && !spectator
-                    && vr.hud_on_head()
                     && !vr.bool("visorHudHotbar")
                 {
                     return;
@@ -9180,6 +9182,7 @@ impl Game<'_> {
             self.dragon_geometry(camera, alpha, &mut entities, &mut additive);
             self.dragon_fireball_geometry(camera, alpha, &mut entities);
             self.lit_entity(dragon..entities.len());
+            self.vr_immersive_geometry([camera.x, camera.y, camera.z], &mut entities);
         }
         pr.lap("pr_dragon_bolts");
         let (celestial, stars) = if title {
@@ -11748,6 +11751,7 @@ impl<'a> Game<'a> {
             riding: None,
             started_riding: Vec::new(),
             rotation_forced: false,
+            teleport_keep_rotation: false,
             posed_rider: None,
             pending_vehicle: None,
             ender_items: vec![None; 27],

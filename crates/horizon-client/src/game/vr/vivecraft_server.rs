@@ -10,7 +10,6 @@
 //! 8b4d6b95a1891d9839f19b45c13e93415c02a31e). Copyright (c) Vivecraft contributors;
 //! LGPL-3.0-or-later, see crates/horizon-vivecraft/LICENSE-LGPL-3.0. The logic is in the
 //! `horizon-vivecraft` crate (`server`); this file moves bytes.
-use super::commands::Target;
 use super::{Game, lan::LanHost};
 use horizon_protocol::packets::{configuration::CustomPayload, play::Clientbound as C};
 use horizon_vivecraft::{
@@ -332,7 +331,7 @@ impl Game<'_> {
                 Action::Teleport { x, y, z } => {
                     // `absSnapTo(x, y, z)`, keeping the rotation.
                     let pos = [f64::from(x), f64::from(y), f64::from(z)];
-                    let _ = self.as_guest(conn, |g| g.teleport_to(Target::Player, pos, None, true));
+                    let _ = self.as_guest(conn, |g| g.teleport_to_keep_rotation(pos));
                 }
                 Action::FoodExhaustion(amount) => {
                     let _ = self.as_guest(conn, |g| {

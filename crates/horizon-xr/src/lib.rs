@@ -1509,45 +1509,39 @@ impl Session {
             horizon_client_input::vr_bindings::uncaptured_buttons(&settings, key, logical, captured)
                 > 0.5
         };
-        let off_primary = held_uncap("questBindOffUse");
+        // The game may take a trigger for a gesture (touching a button,
+        // drawing a bow); on the HUD the main one picks a slot instead.
+        let [main_taken, off_taken] = input::triggers_captured();
+        let trigger_captured = [
+            input::VrCapturedButtons {
+                trigger: captured[0].trigger || main_taken,
+                ..captured[0]
+            },
+            input::VrCapturedButtons {
+                trigger: captured[1].trigger || off_taken,
+                ..captured[1]
+            },
+        ];
+        let trig_val = |key| {
+            horizon_client_input::vr_bindings::uncaptured_buttons(
+                &settings,
+                key,
+                logical,
+                trigger_captured,
+            )
+        };
+        let off_primary = trig_val("questBindOffUse") > 0.5;
         input::set_off_use(!menu && off_primary);
         let keyboard_button = held_uncap("questBindKeyboard");
         if keyboard_button && !self.keyboard_button {
             input::request_keyboard_toggle();
         }
         self.keyboard_button = keyboard_button;
-        // Visor's Touch layout (`ActionLeftMouse`, `ActionRightMouse`, ...): the main trigger
-        // attacks (left click), A uses with the main hand (right click) and X with the off hand,
-        // B jumps, the main stick's click sneaks (`ActionShift`), Y opens the game menu
-        // (`ActionMenu`), the grips open the hotbar wheels.
+        // Two-handed Touch layout: RT/B break/use on main hand, Y/LT break/use on off hand,
+        // A jumps, X teleports, grips open hotbar wheels (or Shift in inventories).
         if !menu {
-            // The game may take a trigger for a gesture (touching a button,
-            // drawing a bow); on the HUD the main one picks a slot instead.
-            let [main_taken, off_taken] = input::triggers_captured();
-            let trigger_captured = [
-                input::VrCapturedButtons {
-                    trigger: captured[0].trigger || main_taken,
-                    ..captured[0]
-                },
-                input::VrCapturedButtons {
-                    trigger: captured[1].trigger || off_taken,
-                    ..captured[1]
-                },
-            ];
-            let trig_val = |key| {
-                horizon_client_input::vr_bindings::uncaptured_buttons(
-                    &settings,
-                    key,
-                    logical,
-                    trigger_captured,
-                )
-            };
             let attack_main = trig_val("questBindAttack");
-            let attack_off = if input::two_handed() {
-                trig_val("questBindOffAttack")
-            } else {
-                0.0
-            };
+            let attack_off = trig_val("questBindOffAttack");
             pad.triggers = [
                 trig_val("questBindUse").max(trig_val("questBindOffUse")),
                 if hud_slot.is_some() {

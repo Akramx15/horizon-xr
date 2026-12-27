@@ -50,14 +50,14 @@ pub const QUEST_CONTROLS: Preset = Preset {
     id: "quest_controls",
     name_key: "horizon.vr.bindings.reset",
     values: &[
-        ("questBindOffAttack", "OFF_TRIGGER"),
-        ("questBindJump", "MAIN_SECONDARY"),
+        ("questBindOffAttack", "OFF_SECONDARY"),
+        ("questBindJump", "MAIN_PRIMARY"),
         ("questBindAttack", "MAIN_TRIGGER"),
-        ("questBindUse", "MAIN_PRIMARY"),
-        ("questBindOffUse", "OFF_PRIMARY"),
+        ("questBindUse", "MAIN_SECONDARY"),
+        ("questBindOffUse", "OFF_TRIGGER"),
         ("questBindInventory", "NONE"),
         ("questBindDrop", "NONE"),
-        ("questBindSwap", "NONE"),
+        ("questBindSwap", "OFF_STICK"),
         ("questBindChat", "NONE"),
         ("questBindKeyboard", "NONE"),
         ("questBindRadial", "NONE"),
@@ -65,7 +65,8 @@ pub const QUEST_CONTROLS: Preset = Preset {
         ("questBindSprint", "NONE"),
         ("questBindMainHotbar", "MAIN_GRIP"),
         ("questBindOffHotbar", "OFF_GRIP"),
-        ("questBindMenu", "OFF_SECONDARY"),
+        ("questBindMenu", "NONE"),
+        ("questBindTeleport", "OFF_PRIMARY"),
         ("questMoveStick", "OFF"),
         ("questTurnStick", "MAIN"),
     ],
@@ -103,7 +104,13 @@ mod tests {
         s.set("questBindJump", "OFF_PRIMARY");
         s.set("questMoveStick", "MAIN");
         assert!(apply("quest_controls", &mut s));
-        assert_eq!(s.enum_name("questBindJump"), "MAIN_SECONDARY");
+        assert_eq!(s.enum_name("questBindJump"), "MAIN_PRIMARY");
+        assert_eq!(s.enum_name("questBindUse"), "MAIN_SECONDARY");
+        assert_eq!(s.enum_name("questBindOffAttack"), "OFF_SECONDARY");
+        assert_eq!(s.enum_name("questBindOffUse"), "OFF_TRIGGER");
+        assert_eq!(s.enum_name("questBindTeleport"), "OFF_PRIMARY");
+        assert_eq!(s.enum_name("questBindSwap"), "OFF_STICK");
+        assert_eq!(s.enum_name("questBindMenu"), "NONE");
         assert_eq!(s.enum_name("questMoveStick"), "OFF");
         assert_eq!(s.float("manualCalibration"), 1.8);
         assert_eq!(s.float("worldScale"), 2.0);

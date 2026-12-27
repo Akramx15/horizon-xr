@@ -40,72 +40,187 @@ impl Renderer {
         self.room.as_ref().is_some_and(room_scene::RoomScene::real)
     }
 
-    /// Swap the entire compatible pipeline set atomically; a failed variant
-    /// leaves the original renderer intact. Calling again restores mono handles.
-    pub(super) fn swap_stereo_pipelines(&mut self) -> bool {
-        let mut slots = vec![
-            &mut self.solid.plain,
-            &mut self.solid_opaque.plain,
-            &mut self.solid_cutout.plain,
-            &mut self.fluid_pipeline,
-            &mut self.translucent,
-            &mut self.sky,
-            &mut self.sky_base,
-            &mut self.sky_base_after_solid,
-            &mut self.sunrise_pipeline,
-            &mut self.sunrise_after_solid,
-            &mut self.dark_disc,
-            &mut self.dark_disc_after_solid,
-            &mut self.depth_reset,
-            &mut self.lines,
-            &mut self.lines_secondary,
-            &mut self.debug_lines_opaque,
-            &mut self.debug_lines,
-            &mut self.debug_lines_on_top,
-            &mut self.entity_pipeline,
-            &mut self.static_entity_pipeline,
-            &mut self.crumbling_pipeline,
-            &mut self.shadow_blob_pipeline,
-            &mut self.translucent_item_pipeline,
-            &mut self.water_mask_pipeline,
-            &mut self.cloud_pipeline,
-            &mut self.additive_pipeline,
-            &mut self.dragon_rays_pipeline,
-            &mut self.energy_swirl_pipeline,
-            &mut self.lightning_pipeline,
-            &mut self.see_through_pipeline,
-            &mut self.text_polygon_offset_pipeline,
-            &mut self.celestial.added,
-            &mut self.celestial_after_solid.added,
-            &mut self.stars.pipeline,
-            &mut self.stars.pipeline_after_solid,
-            &mut self.weather.pipeline,
-        ];
-        if let Some(lean) = &mut self.lean_cutout {
-            slots.push(lean);
+    /// Whether a complete set of stereo (multiview) pipeline alternates exists for this
+    /// renderer; probed and cached once instead of allocating and locking 4x per frame.
+    pub(super) fn has_stereo_pipelines(&mut self) -> bool {
+        if let Some(cached) = &self.stereo_pipeline_cache {
+            return cached.is_some();
         }
-        slots.extend(self.screen_pipelines.iter_mut());
-        if let Some(pipelines) = &mut self.screen_world_pipelines {
-            slots.extend(pipelines.iter_mut());
+        let mut refs: Vec<&wgpu::RenderPipeline> = Vec::with_capacity(64);
+        refs.extend([
+            &self.solid.plain,
+            &self.solid_opaque.plain,
+            &self.solid_cutout.plain,
+            &self.fluid_pipeline,
+            &self.translucent,
+            &self.sky,
+            &self.sky_base,
+            &self.sky_base_after_solid,
+            &self.sunrise_pipeline,
+            &self.sunrise_after_solid,
+            &self.dark_disc,
+            &self.dark_disc_after_solid,
+            &self.depth_reset,
+            &self.lines,
+            &self.lines_secondary,
+            &self.debug_lines_opaque,
+            &self.debug_lines,
+            &self.debug_lines_on_top,
+            &self.entity_pipeline,
+            &self.static_entity_pipeline,
+            &self.crumbling_pipeline,
+            &self.shadow_blob_pipeline,
+            &self.translucent_item_pipeline,
+            &self.water_mask_pipeline,
+            &self.cloud_pipeline,
+            &self.additive_pipeline,
+            &self.dragon_rays_pipeline,
+            &self.energy_swirl_pipeline,
+            &self.lightning_pipeline,
+            &self.see_through_pipeline,
+            &self.text_polygon_offset_pipeline,
+            &self.celestial.added,
+            &self.celestial_after_solid.added,
+            &self.stars.pipeline,
+            &self.stars.pipeline_after_solid,
+            &self.weather.pipeline,
+        ]);
+        if let Some(lean) = &self.lean_cutout {
+            refs.push(lean);
         }
-        slots.extend(self.terrain_model_pipelines.iter_mut());
-        if let Some(flat) = &mut self.flat {
-            slots.extend([
-                &mut flat.solid.plain,
-                &mut flat.solid_opaque.plain,
-                &mut flat.solid_cutout.plain,
-                &mut flat.solid_mirror,
-                &mut flat.translucent,
+        refs.extend(self.screen_pipelines.iter());
+        if let Some(pipelines) = &self.screen_world_pipelines {
+            refs.extend(pipelines.iter());
+        }
+        refs.extend(self.terrain_model_pipelines.iter());
+        if let Some(flat) = &self.flat {
+            refs.extend([
+                &flat.solid.plain,
+                &flat.solid_opaque.plain,
+                &flat.solid_cutout.plain,
+                &flat.solid_mirror,
+                &flat.translucent,
             ]);
         }
-        let variants = self.reuse.alternates(slots.iter().map(|p| &**p));
-        let Some(variants) = variants else {
+        let variants = self.reuse.alternates(refs.into_iter());
+        let ok = variants.is_some();
+        self.stereo_pipeline_cache = Some(variants);
+        ok
+    }
+
+    /// Swap the entire compatible pipeline set atomically in-place against the cached
+    /// alternates (zero allocations per frame); a missing variant leaves the renderer intact.
+    /// Calling again restores mono handles.
+    pub(super) fn swap_stereo_pipelines(&mut self) -> bool {
+        if !self.has_stereo_pipelines() {
+            return false;
+        }
+        let Some(Some(alts)) = &mut self.stereo_pipeline_cache else {
             return false;
         };
-        for (slot, variant) in slots.into_iter().zip(variants) {
-            *slot = variant;
+        let mut i = 0;
+        let mut swap = |slot: &mut wgpu::RenderPipeline| {
+            std::mem::swap(slot, &mut alts[i]);
+            i += 1;
+        };
+        swap(&mut self.solid.plain);
+        swap(&mut self.solid_opaque.plain);
+        swap(&mut self.solid_cutout.plain);
+        swap(&mut self.fluid_pipeline);
+        swap(&mut self.translucent);
+        swap(&mut self.sky);
+        swap(&mut self.sky_base);
+        swap(&mut self.sky_base_after_solid);
+        swap(&mut self.sunrise_pipeline);
+        swap(&mut self.sunrise_after_solid);
+        swap(&mut self.dark_disc);
+        swap(&mut self.dark_disc_after_solid);
+        swap(&mut self.depth_reset);
+        swap(&mut self.lines);
+        swap(&mut self.lines_secondary);
+        swap(&mut self.debug_lines_opaque);
+        swap(&mut self.debug_lines);
+        swap(&mut self.debug_lines_on_top);
+        swap(&mut self.entity_pipeline);
+        swap(&mut self.static_entity_pipeline);
+        swap(&mut self.crumbling_pipeline);
+        swap(&mut self.shadow_blob_pipeline);
+        swap(&mut self.translucent_item_pipeline);
+        swap(&mut self.water_mask_pipeline);
+        swap(&mut self.cloud_pipeline);
+        swap(&mut self.additive_pipeline);
+        swap(&mut self.dragon_rays_pipeline);
+        swap(&mut self.energy_swirl_pipeline);
+        swap(&mut self.lightning_pipeline);
+        swap(&mut self.see_through_pipeline);
+        swap(&mut self.text_polygon_offset_pipeline);
+        swap(&mut self.celestial.added);
+        swap(&mut self.celestial_after_solid.added);
+        swap(&mut self.stars.pipeline);
+        swap(&mut self.stars.pipeline_after_solid);
+        swap(&mut self.weather.pipeline);
+        if let Some(lean) = &mut self.lean_cutout {
+            swap(lean);
         }
+        for p in &mut self.screen_pipelines {
+            swap(p);
+        }
+        if let Some(pipelines) = &mut self.screen_world_pipelines {
+            for p in pipelines {
+                swap(p);
+            }
+        }
+        for p in &mut self.terrain_model_pipelines {
+            swap(p);
+        }
+        if let Some(flat) = &mut self.flat {
+            swap(&mut flat.solid.plain);
+            swap(&mut flat.solid_opaque.plain);
+            swap(&mut flat.solid_cutout.plain);
+            swap(&mut flat.solid_mirror);
+            swap(&mut flat.translucent);
+        }
+        debug_assert_eq!(i, alts.len());
         true
+    }
+
+    /// Cached stereo `vis_mask::EyeMask` pair keyed by `Arc::ptr_eq` on `HiddenArea` + tangents.
+    fn cached_stereo_mask(
+        &mut self,
+        areas: &Arc<[headset::HiddenArea; 2]>,
+        tangents: [[f32; 4]; 2],
+    ) -> Option<Arc<[vis_mask::EyeMask; 2]>> {
+        let bits = tangents.map(|t| t.map(f32::to_bits));
+        if let Some((cached_areas, cached_bits, cached)) = &self.stereo_mask_cache
+            && Arc::ptr_eq(cached_areas, areas)
+            && *cached_bits == bits
+        {
+            return cached.clone();
+        }
+        let built = vis_mask::EyeMask::new(&areas[0], tangents[0])
+            .zip(vis_mask::EyeMask::new(&areas[1], tangents[1]))
+            .map(|(l, r)| Arc::new([l, r]));
+        self.stereo_mask_cache = Some((Arc::clone(areas), bits, built.clone()));
+        built
+    }
+
+    /// Cached single-eye `vis_mask::EyeMask` keyed by `Arc::ptr_eq` on `HiddenArea` + tangents.
+    fn cached_eye_mask(
+        &mut self,
+        eye: usize,
+        areas: &Arc<[headset::HiddenArea; 2]>,
+        tangents: [f32; 4],
+    ) -> Option<Arc<vis_mask::EyeMask>> {
+        let bits = tangents.map(f32::to_bits);
+        if let Some((cached_areas, cached_bits, cached)) = &self.eye_mask_cache[eye]
+            && Arc::ptr_eq(cached_areas, areas)
+            && *cached_bits == bits
+        {
+            return cached.clone();
+        }
+        let built = vis_mask::EyeMask::new(&areas[eye], tangents).map(Arc::new);
+        self.eye_mask_cache[eye] = Some((Arc::clone(areas), bits, built.clone()));
+        built
     }
 
     pub(super) fn stereo_compatible(&self, frame: &Frame) -> bool {
@@ -223,10 +338,7 @@ impl Renderer {
             .is_some_and(|info| native_array_wanted(info, native_stereo, self.native_array_failed))
             && layers != headset::Layers::Flat
             && self.stereo_compatible(frame)
-            && self.swap_stereo_pipelines();
-        if request_array {
-            assert!(self.swap_stereo_pipelines());
-        }
+            && self.has_stereo_pipelines();
         let request_spacewarp =
             layers == headset::Layers::World && self.spacewarp_compatible(frame);
         if !request_spacewarp && let Some(sw) = &mut self.spacewarp {
@@ -384,10 +496,7 @@ impl Renderer {
                         .as_ref()
                         .filter(|_| multiview::stereo_vis_mask())
                         .and_then(|m| {
-                            Some([
-                                vis_mask::EyeMask::new(&m[0], poses[0].tangents)?,
-                                vis_mask::EyeMask::new(&m[1], poses[1].tangents)?,
-                            ])
+                            self.cached_stereo_mask(m, [poses[0].tangents, poses[1].tangents])
                         });
                     self.stereo_views = Some(eye_views);
                     self.headset_eye = Some((self.stereo_views.unwrap()[0], cull));
@@ -477,7 +586,7 @@ impl Renderer {
                 {
                     self.eye_mask = masks
                         .as_ref()
-                        .and_then(|m| vis_mask::EyeMask::new(&m[eye], pose.tangents));
+                        .and_then(|m| self.cached_eye_mask(eye, m, pose.tangents));
                     if let Some(sw) = &mut self.spacewarp {
                         sw.eye = eye;
                     }
@@ -682,20 +791,9 @@ impl Renderer {
             .prepare(&self.device, &mut self.uploads, encoder, hud, size);
         if let Some(image) = image {
             let view = image.create_view(&Default::default());
-            drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Horizon headset HUD clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            }));
-            self.hud.draw_range(
+            // Clear and draw in a single tiled render pass (or clear-only when empty) so Adreno
+            // doesn't flush and reload the panel image twice per frame.
+            self.hud.draw_range_cleared(
                 encoder,
                 &view,
                 None,
@@ -704,6 +802,7 @@ impl Renderer {
                 size,
                 0..hud.vertices.len() as u32,
                 None,
+                Some(wgpu::Color::TRANSPARENT),
             );
         }
     }
@@ -861,11 +960,16 @@ fn native_array_wanted(
         }
 }
 
-/// `HORIZON_XR_LAYOUT=barrier`: leave the headset's images in the runtime's layout with a
-/// barrier instead of a load-and-store pass (off: the pass, which is known to work).
+/// Leave the headset's drawn images in the runtime's layout via an explicit barrier by default,
+/// avoiding a full-image tiled load+store pass (~30 MB/eye on Adreno). Set
+/// `HORIZON_XR_LAYOUT=pass` to opt back into the legacy load-and-store pass.
 fn layout_by_barrier() -> bool {
     static BARRIER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *BARRIER.get_or_init(|| std::env::var("HORIZON_XR_LAYOUT").as_deref() == Ok("barrier"))
+    *BARRIER.get_or_init(|| layout_by_barrier_for(std::env::var("HORIZON_XR_LAYOUT").ok().as_deref()))
+}
+
+fn layout_by_barrier_for(env: Option<&str>) -> bool {
+    !matches!(env, Some(v) if v.eq_ignore_ascii_case("pass"))
 }
 
 #[cfg(test)]
@@ -979,5 +1083,13 @@ mod native_array_tests {
             ..DisplayInfo::default()
         };
         assert!(!native_array_wanted(&incapable, true, false));
+    }
+
+    #[test]
+    fn layout_by_barrier_defaults_on_with_pass_opt_out() {
+        assert!(super::layout_by_barrier_for(None));
+        assert!(super::layout_by_barrier_for(Some("barrier")));
+        assert!(!super::layout_by_barrier_for(Some("pass")));
+        assert!(!super::layout_by_barrier_for(Some("PASS")));
     }
 }

@@ -282,6 +282,14 @@ impl Game<'_> {
         use horizon_client::container_screen::Button;
         if right { Button::Right } else { Button::Left }
     }
+    /// Context-sensitive Right Grip (`MAIN_GRIP`) acts as Shift inside VR inventory/container
+    /// and creative screens without mutating `self.modifiers`.
+    pub(super) fn headset_menu_grip_shift(&self) -> bool {
+        horizon_client::headset::active()
+            && matches!(self.screen, Screen::Inventory | Screen::Creative)
+            && self.title.is_none()
+            && horizon_client::headset::hand_buttons()[0].grip > 0.5
+    }
     /// `Screen.hasShiftDown` / `InputWithModifiers.hasShiftDown`: 26.3 keeps
     /// no key cache — every event answers with its own modifiers bit
     /// (`InputWithModifiers.java:54-56`, `keys = 3`), and the pointer and
@@ -291,7 +299,7 @@ impl Game<'_> {
     /// and a sneak the key no longer held: #4166's in-game report), so a
     /// cached key set is not vanilla's answer.
     pub(super) fn has_shift_down(&self) -> bool {
-        self.modifiers.shift_key()
+        self.modifiers.shift_key() || self.headset_menu_grip_shift()
     }
     /// The same live word for Control (`InputWithModifiers.hasControlDown`).
     pub(super) fn has_control_down(&self) -> bool {

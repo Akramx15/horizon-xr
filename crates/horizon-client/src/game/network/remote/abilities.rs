@@ -42,6 +42,9 @@ impl Game<'_> {
         self.yaw = if p.relative_yaw {
             self.yaw + p.yaw
         } else {
+            if horizon_client::headset::active() {
+                self.pad.headset.head_yaw = None;
+            }
             p.yaw
         };
         self.pitch = (if p.relative_pitch {

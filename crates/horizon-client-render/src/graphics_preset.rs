@@ -5,7 +5,7 @@
 //! choice: the display preferences (`graphics_ui`'s `touched`), Far Detail and Leaf
 //! Culling, which follow the machine and the look the player picked, and Translucent
 //! Batching, on unless the player turned it off.
-use super::{EntityCullingMode, GpuCullingMode, ParticleCullingMode, Preset, Upscaling};
+use super::{EntityCullingMode, FarDetail, GpuCullingMode, ParticleCullingMode, Preset, Upscaling};
 use crate::settings::Settings;
 
 /// What differs between the presets. Every one of them also turns on entity and particle
@@ -28,6 +28,8 @@ struct Table {
     weather_radius: i32,
     /// Far terrain's range in chunks; 0 is off.
     lod_distance: u32,
+    /// Optional far terrain detail override (set by Quest presets; `None` preserves user choice).
+    far_detail: Option<FarDetail>,
     opaque_ice: bool,
     resolution_scale: u32,
     fxaa: bool,
@@ -48,6 +50,7 @@ fn table(preset: Preset) -> Option<Table> {
             cutout_leaves: false,
             weather_radius: 3,
             lod_distance: 0,
+            far_detail: None,
             opaque_ice: true,
             resolution_scale: 75,
             fxaa: false,
@@ -65,6 +68,7 @@ fn table(preset: Preset) -> Option<Table> {
             cutout_leaves: false,
             weather_radius: 3,
             lod_distance: 0,
+            far_detail: None,
             opaque_ice: false,
             resolution_scale: 100,
             fxaa: false,
@@ -82,6 +86,7 @@ fn table(preset: Preset) -> Option<Table> {
             cutout_leaves: true,
             weather_radius: 5,
             lod_distance: 0,
+            far_detail: None,
             opaque_ice: false,
             resolution_scale: 100,
             fxaa: false,
@@ -99,6 +104,7 @@ fn table(preset: Preset) -> Option<Table> {
             cutout_leaves: true,
             weather_radius: 10,
             lod_distance: 64,
+            far_detail: None,
             opaque_ice: false,
             resolution_scale: 100,
             fxaa: true,
@@ -116,6 +122,7 @@ fn table(preset: Preset) -> Option<Table> {
             cutout_leaves: true,
             weather_radius: 10,
             lod_distance: 128,
+            far_detail: None,
             opaque_ice: false,
             resolution_scale: 100,
             fxaa: true,
@@ -139,7 +146,8 @@ fn table(preset: Preset) -> Option<Table> {
             entity_distance: 0.75,
             cutout_leaves: false,
             weather_radius: 5,
-            lod_distance: 0,
+            lod_distance: 32,
+            far_detail: Some(FarDetail::Reduced),
             opaque_ice: false,
             resolution_scale: 100,
             fxaa: false,
@@ -159,7 +167,8 @@ fn table(preset: Preset) -> Option<Table> {
             entity_distance: 0.5,
             cutout_leaves: false,
             weather_radius: 3,
-            lod_distance: 0,
+            lod_distance: 16,
+            far_detail: Some(FarDetail::Reduced),
             opaque_ice: false,
             resolution_scale: 100,
             fxaa: false,
@@ -180,7 +189,8 @@ fn table(preset: Preset) -> Option<Table> {
             entity_distance: 0.75,
             cutout_leaves: false,
             weather_radius: 5,
-            lod_distance: 0,
+            lod_distance: 24,
+            far_detail: Some(FarDetail::Reduced),
             opaque_ice: false,
             resolution_scale: 100,
             fxaa: false,
@@ -201,7 +211,8 @@ fn table(preset: Preset) -> Option<Table> {
             entity_distance: 1.0,
             cutout_leaves: true,
             weather_radius: 5,
-            lod_distance: 0,
+            lod_distance: 48,
+            far_detail: Some(FarDetail::Full),
             opaque_ice: false,
             resolution_scale: 100,
             fxaa: false,
@@ -290,6 +301,15 @@ pub const RESTART_KEYS: &[&str] = &[
     "horizonLeanOpaque",
     "horizonLeanCutout",
     "horizonOcclusionCulling",
+    "horizonMergeFaces",
+    "horizonAggressiveMesh",
+    "horizonShrinkPlants",
+    "horizonPlantDensity",
+    "horizonNearestLightmap",
+    "horizonPlantDistance",
+    "horizonSplitStreams",
+    "horizonFlatDraws",
+    "horizonPinBigCores",
 ];
 
 /// The [`RESTART_KEYS`] whose value differs from the one the game started with, for the note
@@ -355,6 +375,9 @@ pub fn apply_preset(preset: Preset, s: &mut Settings) {
     let g = &mut s.horizon;
     g.preset = preset;
     g.lod_distance = t.lod_distance;
+    if let Some(far_detail) = t.far_detail {
+        g.far_detail = far_detail;
+    }
     g.cave_culling = true;
     g.gpu_culling = GpuCullingMode::Auto;
     g.entity_culling = EntityCullingMode::Asynchronous;
@@ -522,5 +545,33 @@ mod quest_tests {
         s.startup_vr = s.vr.clone();
         apply_preset(Preset::QuestFast, &mut s);
         assert_eq!(restart_pending(&s), ["renderScaleFactor"]);
+    }
+
+    #[test]
+    fn quest_presets_keep_non_zero_fake_lod_and_experiments_require_restart() {
+        use crate::graphics::FarDetail;
+        let mut s = Settings::default();
+        for (preset, expected_lod, expected_detail) in [
+            (Preset::QuestBattery, 16, FarDetail::Reduced),
+            (Preset::QuestFast, 24, FarDetail::Reduced),
+            (Preset::Quest, 32, FarDetail::Reduced),
+            (Preset::QuestQuality, 48, FarDetail::Full),
+        ] {
+            apply_preset(preset, &mut s);
+            assert_eq!(s.horizon.lod_distance, expected_lod, "{preset:?}");
+            assert_eq!(s.horizon.far_detail, expected_detail, "{preset:?}");
+        }
+        s.startup_vr = s.vr.clone();
+        assert!(restart_pending(&s).is_empty());
+        {
+            let vr = std::sync::Arc::make_mut(&mut s.vr);
+            vr.set_bool("horizonMergeFaces", true);
+            vr.set_bool("horizonSplitStreams", true);
+            vr.set_bool("horizonPinBigCores", true);
+        }
+        let pending = restart_pending(&s);
+        assert!(pending.contains(&"horizonMergeFaces"));
+        assert!(pending.contains(&"horizonSplitStreams"));
+        assert!(pending.contains(&"horizonPinBigCores"));
     }
 }

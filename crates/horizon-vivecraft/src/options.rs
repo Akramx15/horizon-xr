@@ -301,7 +301,7 @@ mod tests {
     fn duplicate_quest_bindings_are_reported_and_unbinding_clears_the_conflict() {
         let mut s = VrSettings::default();
         assert!(!binding_conflict(&s, "questBindJump"));
-        s.set("questBindInventory", "MAIN_SECONDARY");
+        s.set("questBindInventory", "MAIN_PRIMARY");
         assert!(binding_conflict(&s, "questBindJump"));
         assert!(binding_conflict(&s, "questBindInventory"));
         s.set("questBindJump", "NONE");

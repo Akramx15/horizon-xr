@@ -138,6 +138,9 @@ pub fn start<G>(
     if let Err(e) = horizon_hooks::settings::register(&horizon_client::gamepad::store::STORE) {
         log::error!("Controllers: their settings came too late: {e}");
     }
+    if let Err(e) = game::vr_immersive_settings::register() {
+        log::error!("ImmersiveMC: settings/page registration came too late: {e}");
+    }
     horizon_hooks::engine::seal();
     // The text crates ship (`horizon_hooks::lang`), loaded with the game's own languages.
     horizon_client::lang::install_crate_files(horizon_hooks::lang::engine::all());

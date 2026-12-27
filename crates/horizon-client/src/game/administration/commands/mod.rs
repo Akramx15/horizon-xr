@@ -1531,6 +1531,12 @@ impl Game<'_> {
     ) {
         self.teleport_to_relative(t, pos, rotation, [false; 3], turn_riders);
     }
+    /// Position-only teleport (`absSnapTo(x, y, z)` for VR Visor/Vivecraft teleports):
+    /// keeps the client's rotation untouched via `Y_ROT | X_ROT` relative flags.
+    pub(in crate::game) fn teleport_to_keep_rotation(&mut self, pos: [f64; 3]) {
+        self.teleport_to(Target::Player, pos, None, true);
+        self.teleport_keep_rotation = true;
+    }
     fn teleport_to_relative(
         &mut self,
         t: Target,
@@ -1613,6 +1619,7 @@ impl Game<'_> {
                     p.teleported = true;
                     p.teleported_delta = relative;
                 }
+                self.teleport_keep_rotation = false;
                 self.previous_position = v;
                 if let Some([yaw, pitch]) = rotation {
                     if yaw.is_finite() {

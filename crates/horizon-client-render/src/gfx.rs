@@ -2504,9 +2504,24 @@ pub struct Renderer {
     headset_cull: Option<View>,
     /// The eye being drawn's hidden area, when the visibility mask is on (`vis_mask`), and the
     /// pipeline and buffers that draw it.
-    eye_mask: Option<vis_mask::EyeMask>,
+    eye_mask: Option<Arc<vis_mask::EyeMask>>,
     /// Both eyes' hidden areas for the stereo world pass, which draws each in its own layer.
-    stereo_mask: Option<[vis_mask::EyeMask; 2]>,
+    stereo_mask: Option<Arc<[vis_mask::EyeMask; 2]>>,
+    /// Cached alternate (stereo <-> mono) pipelines for `swap_stereo_pipelines`, probed once
+    /// per renderer instead of allocating two `Vec`s and locking `reuse` 4x per frame.
+    stereo_pipeline_cache: Option<Option<Vec<wgpu::RenderPipeline>>>,
+    /// Cached stereo visibility mask keyed by `Arc::ptr_eq` on `HiddenArea` + eye tangents.
+    stereo_mask_cache: Option<(
+        Arc<[headset::HiddenArea; 2]>,
+        [[u32; 4]; 2],
+        Option<Arc<[vis_mask::EyeMask; 2]>>,
+    )>,
+    /// Cached per-eye visibility masks keyed by `Arc::ptr_eq` on `HiddenArea` + eye tangents.
+    eye_mask_cache: [Option<(
+        Arc<[headset::HiddenArea; 2]>,
+        [u32; 4],
+        Option<Arc<vis_mask::EyeMask>>,
+    )>; 2],
     /// The stereo eyes' last turns and travels, for recall culling's margin and its pause on
     /// fast moves (`quest_render::RecallMotion`).
     recall_motion: quest_render::RecallMotion,
@@ -3344,13 +3359,16 @@ impl Renderer {
             && adapter.get_info().vendor == 0x5143
             && device.limits().max_vertex_buffers >= 3
             && !shader_pack
-            && !flat::wanted(&adapter, &device)
+            && !flat::for_vanilla(&adapter.get_info())
             && quest_switch("HORIZON_QUEST_SPLIT_STREAMS", "horizonSplitStreams");
+        // Split vertex streams are incompatible with storage-pulled flat draws; when requested
+        // on Quest without vanilla flat draws or a shader pack, keep `flat` off so `split_streams`
+        // and `lean_cutout` are not silently blocked by Adreno's storage limits.
+        let flat_wanted = flat::wanted(&adapter, &device) && !split_streams;
         if headset::installed() {
             log::info!(
-                "Quest terrain split vertex streams: {split_streams} (requested {}, flat {}, shader pack {shader_pack})",
+                "Quest terrain split vertex streams: {split_streams} (requested {}, flat {flat_wanted}, shader pack {shader_pack})",
                 quest_switch("HORIZON_QUEST_SPLIT_STREAMS", "horizonSplitStreams"),
-                flat::wanted(&adapter, &device)
             );
         }
         let terrain_buffers = vertex_streams::buffers(split_streams, &instance_attributes);
@@ -3607,7 +3625,7 @@ impl Renderer {
         // The cutout pass's lists that are not fading, where they draw lean (`lean_cutout`).
         let lean_cutout = (lean_cutout(&adapter.get_info())
             && frame_format != LINEAR_FRAME
-            && !flat::wanted(&adapter, &device))
+            && !flat_wanted)
         .then(|| {
             pipeline_with(
                 &plain_constants,
@@ -5168,7 +5186,6 @@ impl Renderer {
             .get_downlevel_capabilities()
             .flags
             .contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION);
-        let flat_wanted = flat::wanted(&adapter, &device);
         // Tiled GPUs draw solid terrain in two passes (`split_solid`): Apple's, and a headset's
         // Adreno (`split_solid_gpu`); meshes put all their opaque quads first, so each pass
         // draws its part in a run or two. Other Metal devices (Intel, AMD) draw one pass.
@@ -5407,7 +5424,11 @@ impl Renderer {
         if headset::installed() {
             log::info!("Quest occlusion culling from read back results: {cull_recall}");
         }
-        let cull = cull::Cull::supported(&adapter, &device)
+        // Gate 2-phase occlusion culling behind `multi_draw` (render time already requires
+        // `self.multi_draw` for non-recall culling), keeping recall occlusion for Quest stereo.
+        let cull = multi_draw
+            .then(|| cull::Cull::supported(&adapter, &device))
+            .flatten()
             .or(cull_recall.then_some(cull::DepthTest::Early))
             .filter(|_| occlusion_culling_requested(&adapter_info, cull_env.as_deref().ok()))
             .map(|depth_test| match cull_env.as_deref() {
@@ -5810,6 +5831,9 @@ impl Renderer {
             headset_cull: None,
             eye_mask: None,
             stereo_mask: None,
+            stereo_pipeline_cache: None,
+            stereo_mask_cache: None,
+            eye_mask_cache: [None, None],
             recall_motion: quest_render::RecallMotion::default(),
             vis_mask: None,
             headset_depth: None,
@@ -10315,9 +10339,10 @@ impl Renderer {
         let split_solid = split_solid_gpu(&self.info) && !msaa_on && !gpu_frame;
         // The cutout quads through the lean pipeline (`lean_cutout`): then the fading lists,
         // whose quads all dither away through `fs_solid`, are a third group after them.
+        // Recall occlusion is single-phase and runs after solid passes, so lean cutout stays on.
         let lean_cutout = split_solid
             && self.lean_cutout.is_some()
-            && cull.is_none()
+            && (cull.is_none() || cull_recall)
             && self.flat.is_none()
             && self.hdr.is_none()
             && self.external.is_none();

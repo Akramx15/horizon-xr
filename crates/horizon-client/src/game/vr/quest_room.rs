@@ -400,7 +400,10 @@ impl Room {
                 Err(e) => log::warn!("Horizon: not signed in: {e}"),
             }
         }
-        let settings = before_loading(&mut options, &handoff.resources)?;
+        let mut settings = before_loading(&mut options, &handoff.resources)?;
+        // Preserve the pre-Room OpenXR startup VR settings so edits made inside the
+        // launcher room still report restart-pending for OpenXR-init keys.
+        settings.startup_vr = self.settings.startup_vr.clone();
         let mut loading = super::resource_loader::build_loading(
             options,
             settings,

@@ -69,6 +69,9 @@ pub(super) struct VrRuntime {
     teleport_binding: bool,
     /// Set by a registered `horizon_hooks::vr::VrHook` (`questBindTeleport`, default `X`).
     pub(super) force_teleport_aim: bool,
+    /// Self-initiated VR teleport destination & timestamp, so an echoed absolute-yaw
+    /// `PlayerPosition` packet preserves the local VR room yaw instead of spinning.
+    pub(in crate::game) pending_vr_teleport: Option<(DVec3, Instant)>,
     eating: EatingTracker,
     scope: TelescopeTracker,
     swim: SwimTracker,
@@ -115,6 +118,7 @@ impl Default for VrRuntime {
             teleport: TeleportTracker::default(),
             teleport_binding: false,
             force_teleport_aim: false,
+            pending_vr_teleport: None,
             eating: EatingTracker::default(),
             scope: TelescopeTracker::default(),
             swim: SwimTracker::default(),
@@ -449,8 +453,14 @@ impl Game<'_> {
                 .backpack
                 .is_active(&settings, &flags, attacking || flags.spectator, bow)
             {
+                let im_bag_hand = (super::vr_immersive_settings::im_active()
+                    && super::vr_immersive_settings::im_on(super::vr_immersive_settings::Im::Bag))
+                .then(|| usize::from(!super::vr_immersive_settings::im_settings().swap_bag_hand));
                 let hits = vr.backpack.tick(&vr.player.room_pre);
                 for (c, hit) in hits.into_iter().enumerate() {
+                    if im_bag_hand == Some(c) {
+                        continue;
+                    }
                     let Some(h) = hit.filter(|_| !climbing) else {
                         continue;
                     };
@@ -482,6 +492,9 @@ impl Game<'_> {
 
 impl RoomWalkWorld for GameTeleport<'_, '_> {
     fn no_collision(&mut self, bb: Aabb) -> bool {
+        if self.0.vr_immersive_blocks(bb.min.to_array(), bb.max.to_array()) {
+            return false;
+        }
         TeleportWorld::no_collision(self, bb)
     }
 }
@@ -976,8 +989,8 @@ impl Game<'_> {
         };
         let buttons = headset::hand_buttons();
         let grab = [buttons[0].grip > 0.6, buttons[1].grip > 0.6];
-        // Visor's jump is B (`GameActionJump`).
-        let jump_key = buttons[0].secondary;
+        let jump_key =
+            horizon_client_input::vr_bindings::held(&settings, "questBindJump", buttons, false);
         let net = &self.vivecraft.net;
         let mut climb = std::mem::take(&mut self.pad.headset.vr.climb);
         climb.server_blockmode = net.climb_blockmode;
@@ -1578,7 +1591,11 @@ impl Game<'_> {
     /// there (offline).
     pub(super) fn vr_tick(&mut self) {
         if !headset::active() {
+            self.vr_immersive_desktop_tick();
             return;
+        }
+        if let Err(e) = self.vr_immersive_tick() {
+            log::warn!("ImmersiveMC tick error: {e}");
         }
         let flags = self.vr_flags();
         self.vr_hit_response();
@@ -1625,6 +1642,7 @@ impl Game<'_> {
                 .teleport
                 .spend_energy(&limits, from.distance(to));
         }
+        self.pad.headset.vr.pending_vr_teleport = Some((to, Instant::now()));
         match done {
             Teleport::Direct { to, direct_packet } => {
                 self.teleport_to(super::commands::Target::Player, to.to_array(), None, true);

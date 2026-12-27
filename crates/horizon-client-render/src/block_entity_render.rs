@@ -118,6 +118,22 @@ fn is_baked_lights(lights: (Vec3, Vec3)) -> bool {
     !(lights == DIFFUSE_LIGHTS_OVERWORLD || lights == DIFFUSE_LIGHTS_NETHER)
 }
 
+/// Fast atomic idle guard so lectern rendering takes zero mutex locks when no lectern is open in VR.
+pub static VR_HIDDEN_LECTERN_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The lectern whose book ImmersiveMC draws itself (VR port), skipped here.
+pub static VR_HIDDEN_LECTERN: std::sync::Mutex<Option<[i32; 3]>> = std::sync::Mutex::new(None);
+
+/// Updates the ImmersiveMC hidden lectern override and its atomic fast-path guard.
+pub fn set_vr_hidden_lectern(pos: Option<[i32; 3]>) {
+    if pos.is_none() && !VR_HIDDEN_LECTERN_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    *VR_HIDDEN_LECTERN.lock().unwrap_or_else(|e| e.into_inner()) = pos;
+    VR_HIDDEN_LECTERN_ACTIVE.store(pos.is_some(), std::sync::atomic::Ordering::Release);
+}
+
 /// `Lighting` level light directions (overworld/end and nether).
 #[inline]
 pub fn diffuse_lights(nether: bool) -> (Vec3, Vec3) {
@@ -3861,6 +3877,13 @@ impl BlockEntityRenderer {
                 draw_part(model, "root", m, &book_pose(openness, ff1, ff2), paint, out);
             }
             Kind::Lectern { y_rot } => {
+                // ImmersiveMC (VR): its own book replaces this one (`LecternRendererMixin`).
+                if VR_HIDDEN_LECTERN_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+                    && *VR_HIDDEN_LECTERN.lock().unwrap_or_else(|e| e.into_inner())
+                        == Some([pos[0], pos[1], pos[2]])
+                {
+                    return;
+                }
                 // Its own `.jem`'s book, else the enchanting table's.
                 let key = if shapes.models.contains_key("lectern_book") {
                     "lectern_book"

@@ -18,11 +18,14 @@ pub(super) fn observe(
     r: &mut Renderer,
     (cpu_ms, frame_ms): (f32, f32),
 ) {
+    let vr = horizon_client::headset::active();
     // The performance overlay names the scale while it moves on its own.
-    graph.dynamic_scale = g
-        .dynamic_resolution
+    // Desktop Dynamic Resolution and GPU Culling Auto never run in VR (the headset has its
+    // own stereo occlusion recall and VR Dynamic Resolution, and scaling `world_post` breaks
+    // single-pass Quest multiview).
+    graph.dynamic_scale = (!vr && g.dynamic_resolution)
         .then(|| dynamic.scale(g.resolution_scale));
-    if !settled {
+    if !settled || vr {
         return;
     }
     let gpu_ms = r.gpu_times.last().copied();
@@ -63,7 +66,7 @@ pub(super) fn observe(
 /// The world's resolution scale in percent: Dynamic Resolution's where it is on, else the
 /// setting's.
 pub(super) fn world_scale(g: &Graphics, dynamic: &DynamicResolution) -> u32 {
-    if g.dynamic_resolution {
+    if !horizon_client::headset::active() && g.dynamic_resolution {
         dynamic.scale(g.resolution_scale)
     } else {
         g.resolution_scale

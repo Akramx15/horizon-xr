@@ -67,7 +67,7 @@ pub(super) struct Headset {
     /// minus it is where the body faces, which the turn stick and the server
     /// turn. Kept while nothing is tracked; none out of a world, so the next
     /// one lines the room up on the head ([`followed_yaw`]).
-    head_yaw: Option<f32>,
+    pub(in crate::game) head_yaw: Option<f32>,
     /// The pointer's last place on the menu panel (window pixels).
     pointer: Option<(f64, f64)>,
     /// The pointer's buttons as last sent.
@@ -103,7 +103,7 @@ pub(super) struct Headset {
     /// The pointer's left button was down off the panel last frame (a click there closes the screen).
     off_panel_click: bool,
     /// Vivecraft's player data and trackers.
-    pub(super) vr: super::vr::VrRuntime,
+    pub(in crate::game) vr: super::vr::VrRuntime,
     /// `ClientDataHolderVR.swingType`: how the hand moves while it swings.
     pub(super) swing_type: super::headset_hands::SwingType,
     /// Active `horizon_hooks::vr` wrist-inventory overlay state for this frame.
@@ -635,21 +635,26 @@ impl Game<'_> {
         if !headset::active() || headset::settings().seated() {
             return false;
         }
-        let buttons = headset::hand_buttons();
-        let off = buttons[1];
+        let mut buttons = headset::hand_buttons();
+        let radial = self.vr_radial_triggers();
+        for (hand, taken) in buttons.iter_mut().zip(radial) {
+            if taken {
+                hand.trigger = 0.0;
+            }
+        }
+        let captured = headset::captured_buttons();
         let settings = headset::settings();
-        if horizon_client_input::vr_bindings::held(&settings, "questBindAttack", buttons, false)
-            || horizon_client_input::vr_bindings::held(&settings, "questBindUse", buttons, false)
-        {
+        let held = |key| {
+            horizon_client_input::vr_bindings::uncaptured_buttons(&settings, key, buttons, captured)
+                > 0.5
+        };
+        if held("questBindAttack") || held("questBindUse") {
             return false;
         }
-        // Visor's X is the off hand's right click (`ActionRightMouse`): it uses what the off hand
-        // holds, and the off hand also acts for a swing, a meal or a shield.
+        // Off-hand break/use (`questBindOffAttack` / `questBindOffUse`), swings, eating, or
+        // an off-hand item already in use.
         headset::off_use()
-            || (self.offhand_redirect.is_some()
-                && off.trigger > 0.5
-                && !self.vr_radial_triggers()[1]
-                && !headset::captured_buttons()[1].trigger)
+            || held("questBindOffAttack")
             || self.pad.headset.off_pending
             || self.pad.headset.eating == Some(Hand::Off)
             || self.used_hand() == Some(Hand::Off)

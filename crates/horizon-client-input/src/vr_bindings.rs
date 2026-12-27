@@ -96,11 +96,13 @@ mod tests {
     fn a_binding_names_the_hand_its_button_is_on() {
         let mut settings = VrSettings::default();
         assert_eq!(hand(&settings, "questBindRadial"), None);
+        assert_eq!(hand(&settings, "questBindMenu"), None);
+        assert_eq!(hand(&settings, "questBindTeleport"), Some(1));
+        assert_eq!(hand(&settings, "questBindOffAttack"), Some(1));
         settings.set("questBindRadial", "MAIN_SECONDARY");
         assert_eq!(hand(&settings, "questBindRadial"), Some(0));
         settings.set("questBindRadial", "OFF_STICK");
         assert_eq!(hand(&settings, "questBindRadial"), Some(1));
-        assert_eq!(hand(&settings, "questBindMenu"), Some(1));
     }
 
     #[test]
@@ -143,7 +145,7 @@ mod tests {
             0.0
         );
         assert_eq!(
-            uncaptured_value(&settings, "questBindOffAttack", hands, [true, false]),
+            uncaptured_value(&settings, "questBindOffUse", hands, [true, false]),
             0.9
         );
         settings.set("questBindAttack", "MAIN_PRIMARY");
@@ -184,11 +186,13 @@ mod tests {
             VrCapturedButtons::default(),
         ];
         assert_eq!(uncaptured_buttons(&settings, "questBindAttack", hands, captured), 0.0);
-        assert_eq!(uncaptured_buttons(&settings, "questBindUse", hands, captured), 0.0);
-        assert_eq!(uncaptured_buttons(&settings, "questBindJump", hands, captured), 1.0);
+        assert_eq!(uncaptured_buttons(&settings, "questBindUse", hands, captured), 1.0);
+        assert_eq!(uncaptured_buttons(&settings, "questBindJump", hands, captured), 0.0);
         assert_eq!(uncaptured_buttons(&settings, "questBindSneak", hands, captured), 0.0);
-        assert_eq!(uncaptured_buttons(&settings, "questBindOffUse", hands, captured), 1.0);
-        assert_eq!(uncaptured_buttons(&settings, "questBindOffAttack", hands, captured), 0.9);
+        assert_eq!(uncaptured_buttons(&settings, "questBindOffUse", hands, captured), 0.9);
+        assert_eq!(uncaptured_buttons(&settings, "questBindOffAttack", hands, captured), 1.0);
+        assert_eq!(uncaptured_buttons(&settings, "questBindTeleport", hands, captured), 1.0);
+        assert_eq!(uncaptured_buttons(&settings, "questBindSwap", hands, captured), 1.0);
         settings.set("questBindSwap", "MAIN_GRIP");
         assert_eq!(uncaptured_buttons(&settings, "questBindSwap", hands, captured), 0.0);
         settings.set("questBindSwap", "OFF_GRIP");
@@ -200,6 +204,7 @@ mod tests {
         let mut settings = VrSettings::default();
         let hands = [
             HandButtons {
+                primary: true,
                 secondary: true,
                 trigger: 0.75,
                 ..Default::default()
@@ -210,6 +215,8 @@ mod tests {
             },
         ];
         assert!(held(&settings, "questBindJump", hands, false));
+        assert!(held(&settings, "questBindUse", hands, false));
+        assert!(held(&settings, "questBindTeleport", hands, false));
         assert!(!held(&settings, "questBindInventory", hands, false));
         assert_eq!(value(&settings, "questBindAttack", hands, false), 0.75);
         assert!(settings.set("questBindJump", "OFF_PRIMARY"));

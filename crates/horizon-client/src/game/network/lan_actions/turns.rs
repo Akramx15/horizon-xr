@@ -914,6 +914,7 @@ impl Game<'_> {
         };
         enum TurnTeleport {
             Command([f64; 3], [bool; 3]),
+            PositionOnly([f64; 3]),
             Position([f64; 3]),
             Rider([f64; 3]),
         }
@@ -1035,6 +1036,7 @@ impl Game<'_> {
                 let teleported = std::mem::take(&mut m.teleported);
                 let teleported_delta = m.teleported_delta;
                 m.teleported_delta = [false; 3];
+                let keep_rotation = std::mem::take(&mut self.teleport_keep_rotation);
                 let moved: f64 = (0..3).map(|k| (at[k] - g.position[k]).powi(2)).sum();
                 g.motion = Some(Box::new(m));
                 // The pearl and the bed took the rider out of its vehicle at their
@@ -1050,8 +1052,10 @@ impl Game<'_> {
                 }
                 if g.vehicle.is_none() && (moved > 0.0001 || turned || teleported) {
                     // A command's teleport carries its relative axes as the
-                    // packet's DELTA flags; any other move is absolute.
-                    if teleported {
+                    // packet's DELTA flags; a VR teleport keeps rotation; any other move is absolute.
+                    if teleported && keep_rotation {
+                        teleport = Some(TurnTeleport::PositionOnly(at));
+                    } else if teleported {
                         teleport = Some(TurnTeleport::Command(at, teleported_delta));
                     } else {
                         teleport = Some(TurnTeleport::Position(at));
@@ -1066,6 +1070,7 @@ impl Game<'_> {
         });
         match teleport {
             Some(TurnTeleport::Command(at, delta)) => host.hub.teleport_command(i, at, delta),
+            Some(TurnTeleport::PositionOnly(at)) => host.hub.teleport_position_only(i, at),
             Some(TurnTeleport::Position(at)) => host.hub.teleport(i, Some(at)),
             Some(TurnTeleport::Rider(at)) => host.hub.teleport_rider(i, at),
             None => {}

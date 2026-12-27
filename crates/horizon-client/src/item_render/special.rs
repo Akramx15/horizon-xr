@@ -457,6 +457,7 @@ pub(super) fn submit_banner_result(
 
 /// `GuiBookModelRenderer.renderToTexture`'s book under `pose`: `BookModel`
 /// set up for `BookModel.State.forAnimation(0, page1, page2, open)`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn submit_book(
     renderer: &ItemRenderer,
     pose: Mat4,
@@ -464,14 +465,10 @@ pub(super) fn submit_book(
     page1: f32,
     page2: f32,
     sprites: &HashMap<String, Rect>,
+    texture: &str,
     sink: &mut dyn ItemSink,
 ) {
-    let (Some(book), Some(r)) = (
-        renderer.part("book"),
-        sprites
-            .get("entity/enchantment/enchanting_table_book")
-            .copied(),
-    ) else {
+    let (Some(book), Some(r)) = (renderer.part("book"), sprites.get(texture).copied()) else {
         return;
     };
     // forAnimation at time 0: (sin(0) * 0.1 + 1.25) * open.

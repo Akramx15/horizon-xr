@@ -140,12 +140,14 @@ impl Game<'_> {
             [false; 2]
         };
         let hook_captured = headset::captured_buttons();
-        let touching: [bool; 2] = std::array::from_fn(|h| touching[h] && !hook_captured[h].suppress_touch);
+        let touching: [bool; 2] =
+            std::array::from_fn(|h| touching[h] && !hook_captured[h].suppress_touch);
+        let im_touch = super::vr_immersive::vr_immersive_touch();
         // The hand that touches a slot of the arm's hotbar picks it with its trigger.
         let slot_hand = usize::from(settings.hud_on_main_arm());
         let on_slot = self.headset_hud_slot().is_some();
         self.headset_capture_triggers(std::array::from_fn(|h| {
-            touching[h] || (h == 0 && bow) || (h == slot_hand && on_slot)
+            touching[h] || im_touch[h] || (h == 0 && bow) || (h == slot_hand && on_slot)
         }));
         self.vr_swim();
     }
@@ -226,6 +228,9 @@ impl Game<'_> {
             let pos = at.map(|v| v.floor() as i32);
             let state = self.world.block(pos[0], pos[1], pos[2]);
             let facts = self.res.facts().get(state);
+            if super::vr_immersive::vr_immersive_takes(&facts.name) {
+                return None;
+            }
             if !facts
                 .classes
                 .iter()

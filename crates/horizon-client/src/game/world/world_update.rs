@@ -494,9 +494,9 @@ impl Game<'_> {
                 renderer.queue_lods(meshes, lod.removed(), lod.take_cutout());
                 // A finished job can hold hundreds of tiles: spread them
                 // over frames rather than stall one.
-                horizon_client::spans::time("lod_upload", || {
-                    renderer.upload_lods(std::time::Duration::from_millis(2))
-                });
+                let lod_budget = super::upload_pace::headset_budget(arriving)
+                    .unwrap_or(std::time::Duration::from_millis(2));
+                horizon_client::spans::time("lod_upload", || renderer.upload_lods(lod_budget));
             }
         }
     }

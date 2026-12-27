@@ -57,6 +57,13 @@ impl Game<'_> {
             C::CustomPayload(p) if p.channel == horizon_visor::CHANNEL => {
                 self.visor_payload(&p.data);
             }
+            // ImmersiveMC's server channel (`vr_immersive`), answered only while active.
+            C::CustomPayload(p)
+                if p.channel == crate::game::vr_immersive::IMC_CHANNEL
+                    && crate::game::vr_immersive_settings::im_active() =>
+            {
+                self.vr_imc_receive(&p.data);
+            }
             // The passages of the chunks the server shows the window.
             C::CustomPayload(p) if p.channel == horizon_protocol::passage_sync::CHANNEL => {
                 self.remote_passage_sync(&p.data);

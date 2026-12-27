@@ -398,10 +398,22 @@ impl Game<'_> {
 
     /// Once per loop iteration: read the pads and act on button changes.
     pub(super) fn poll_pads(&mut self, event_loop: &dyn EventLoopCtl) {
+        let was_in_menu = self.pad_in_menu();
         self.headset_frame(event_loop);
         // A headset's controllers count as the pad, focused or not (its
         // activity's window need not have focus).
-        let headset = horizon_client::headset::pad();
+        let mut headset = horizon_client::headset::pad();
+        // Game<->Menu transition bleed guard: a press toggling a menu inside `headset_frame`
+        // must not leak into the newly entered mode on the same poll.
+        let in_menu = self.pad_in_menu();
+        if let Some(h) = headset.as_mut() {
+            if was_in_menu && !in_menu {
+                h.set(Button::Start, false);
+            } else if !was_in_menu && in_menu {
+                h.set(Button::South, false);
+                h.set(Button::East, false);
+            }
+        }
         self.pad.virtual_input = self.pad.injected != PadState::default() || headset.is_some();
         let context = self.pad_context();
         if let Some(old) = self.pad.context.filter(|old| *old != context) {

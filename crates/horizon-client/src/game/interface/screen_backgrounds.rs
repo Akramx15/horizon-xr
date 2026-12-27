@@ -103,6 +103,11 @@ impl Game<'_> {
     /// `Screen.extractBlurredBackground` over the panorama or the world and
     /// HUD, when `menuBackgroundBlurriness` is at least 1.
     pub(super) fn menu_blur(&self) -> Option<f32> {
+        // In VR, menus draw onto their own OpenXR quad/overlay layer; skipping the
+        // full-screen Gaussian blur avoids a full-resolution TBDR resolve/blur pass.
+        if horizon_client::headset::active() {
+            return None;
+        }
         let blurred = self.remote_loading()
             || self.title.as_ref().is_some_and(|t| {
                 matches!(self.screen, Screen::Options | Screen::Win)
