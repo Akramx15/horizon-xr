@@ -110,6 +110,11 @@ pub(super) struct Headset {
     pub(super) wrist_overlay_active: bool,
     pub(super) wrist_ray_lengths: [Option<f32>; 2],
     pub(super) wrist_hide_shield_hand: Option<Hand>,
+    /// Raw captured buttons emitted by `horizon_hooks::vr` before ImmersiveMC merges its own,
+    /// so ImmersiveMC never masks itself.
+    pub(super) wrist_captured: [horizon_hooks::vr::VrCapturedButtons; 2],
+    /// Laser ray lengths from each hand to a hovered ImmersiveMC slot.
+    pub(super) imc_ray_lengths: [Option<f32>; 2],
 }
 
 impl Headset {
@@ -303,9 +308,12 @@ impl Game<'_> {
         headset::set_overlay_at(headset::OVERLAY_WRIST_INVENTORY, None);
         headset::set_overlay_attach_at(headset::OVERLAY_WRIST_INVENTORY, None);
         headset::set_captured_buttons([horizon_hooks::vr::VrCapturedButtons::default(); 2]);
+        super::vr_immersive::vr_immersive_reset_frame_guards();
         self.pad.headset.wrist_overlay_active = false;
         self.pad.headset.wrist_ray_lengths = [None; 2];
         self.pad.headset.wrist_hide_shield_hand = None;
+        self.pad.headset.wrist_captured = [horizon_hooks::vr::VrCapturedButtons::default(); 2];
+        self.pad.headset.imc_ray_lengths = [None; 2];
         self.pad.headset.vr.force_teleport_aim = false;
     }
 
@@ -447,11 +455,15 @@ impl Game<'_> {
             self.pad.headset.wrist_ray_lengths = [None; 2];
             self.pad.headset.wrist_hide_shield_hand = None;
         }
+        // Keep raw hook captures separate so ImmersiveMC never masks its own inputs.
+        self.pad.headset.wrist_captured = out.captured_buttons;
+        let (imc_cap, imc_rays) = self.vr_immersive_frame_update();
+        self.pad.headset.imc_ray_lengths = imc_rays;
         // Always propagate release-neutral capture guards even when the overlay just hid/closed.
         headset::set_captured_buttons(if self.pad_in_menu() {
             [VrCapturedButtons::default(); 2]
         } else {
-            out.captured_buttons
+            merge_captured(out.captured_buttons, imc_cap)
         });
         for action in out.actions {
             match action {
@@ -1283,15 +1295,17 @@ impl Game<'_> {
             }
             return;
         }
-        // The hands that point at Vivecraft's radial menu or a VR hook's wrist overlay draw their
-        // ray to it, and their crosshair goes (`VREffectsHelper`: none while aiming at an overlay).
+        // The hands that point at Vivecraft's radial menu, a VR hook's wrist overlay, or an
+        // ImmersiveMC slot draw their ray to it, and their crosshair goes (`VREffectsHelper`:
+        // none while aiming at an overlay).
         let radial = self.vr_radial_ray_lengths();
         let wrist = self.pad.headset.wrist_ray_lengths;
+        let imc = self.pad.headset.imc_ray_lengths;
         for (i, hand) in [headset::main_hand(), headset::off_hand()]
             .into_iter()
             .enumerate()
         {
-            if let (Some(hand), Some(length)) = (hand, wrist[i].or(radial[i])) {
+            if let (Some(hand), Some(length)) = (hand, wrist[i].or(radial[i]).or(imc[i])) {
                 on_top.push(menu_pointer_line(camera, body, hand.aim, length));
             }
         }
@@ -1325,7 +1339,7 @@ impl Game<'_> {
         };
         // Vivecraft's yaw is the world's, ours is the play space's.
         let aim = headset::aim().unwrap_or([self.yaw, self.pitch]);
-        if radial[0].is_none() && wrist[0].is_none() {
+        if radial[0].is_none() && wrist[0].is_none() && imc[0].is_none() {
             self.push_crosshair(&settings, camera, &target, [aim[0] + body, aim[1]], sprite);
         }
         // The off hand's too (`horizonOffhandCrosshair`, Horizon's): its trigger attacks and
@@ -1335,6 +1349,7 @@ impl Game<'_> {
             && !settings.seated()
             && radial[1].is_none()
             && wrist[1].is_none()
+            && imc[1].is_none()
             && headset::off_hand().is_some()
             && let Some(target) = self.headset_target(true)
         {
@@ -1409,6 +1424,23 @@ impl Game<'_> {
         self.hand_crosshair.extend(quad_corners);
         self.hand_crosshair.extend(quad_corners.into_iter().rev());
     }
+}
+
+/// Combines per-hand button capture flags from external VR hooks and ImmersiveMC.
+fn merge_captured(
+    a: [horizon_hooks::vr::VrCapturedButtons; 2],
+    b: [horizon_hooks::vr::VrCapturedButtons; 2],
+) -> [horizon_hooks::vr::VrCapturedButtons; 2] {
+    std::array::from_fn(|i| horizon_hooks::vr::VrCapturedButtons {
+        trigger: a[i].trigger || b[i].trigger,
+        grip: a[i].grip || b[i].grip,
+        primary: a[i].primary || b[i].primary,
+        secondary: a[i].secondary || b[i].secondary,
+        stick_click: a[i].stick_click || b[i].stick_click,
+        suppress_swing: a[i].suppress_swing || b[i].suppress_swing,
+        suppress_touch: a[i].suppress_touch || b[i].suppress_touch,
+        suppress_hotbar_wheel: a[i].suppress_hotbar_wheel || b[i].suppress_hotbar_wheel,
+    })
 }
 
 /// The yaw (play space, degrees) the player's facing is measured from this frame (`head_look`):

@@ -196,6 +196,8 @@ struct ImmersiveState {
     /// Each hand (main, off) on a container or a slot this tick: its trigger is ours.
     touch: [bool; 2],
     last_trigger: [bool; 2],
+    /// Each hand's unified slot action (`RT`/`B` for main, `LT` for off) on the previous tick.
+    last_act: [bool; 2],
     /// The triggers before this tick (`last_trigger` holds this tick's once the containers ran).
     prev_trigger: [bool; 2],
     /// Last tick's hand positions, for their speed (`VRUtil.changeForVelocity`).
@@ -231,16 +233,79 @@ struct ImmersiveState {
     laser_drag_seen: u16,
     /// Container identity `(pos, kind)` the current laser drag belongs to.
     laser_drag_open: Option<([i32; 3], Container)>,
-    /// True while holding offhand-use after it closed an active ImmersiveMC station, so repeats
-    /// do not reopen the vanilla menu until released.
-    off_closed_hold: bool,
+    /// True while holding main/off use after opening, closing, or flipping a station, so repeats
+    /// do not double-fire or reopen the vanilla menu until released.
+    closed_hold: [bool; 2],
+    /// 90 Hz release-neutral capture guards so releasing a button after leaving a slot or closing
+    /// a station never leaks into world attack/use/hotbar wheel.
+    guards: ReleaseGuards,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReleaseGuards {
+    trigger: [bool; 2],
+    secondary: [bool; 2],
+    grip: [bool; 2],
+}
+
+impl ReleaseGuards {
+    fn any_armed(&self) -> bool {
+        self.trigger[0]
+            || self.trigger[1]
+            || self.secondary[0]
+            || self.secondary[1]
+            || self.grip[0]
+            || self.grip[1]
+    }
+
+    fn update(
+        &mut self,
+        cap: &mut [horizon_hooks::vr::VrCapturedButtons; 2],
+        buttons: [headset::HandButtons; 2],
+    ) {
+        for c in 0..2 {
+            if self.trigger[c] && buttons[c].trigger <= 0.15 {
+                self.trigger[c] = false;
+            }
+            if cap[c].trigger && buttons[c].trigger > 0.15 {
+                self.trigger[c] = true;
+            }
+            if self.trigger[c] {
+                cap[c].trigger = true;
+            }
+
+            if self.secondary[c] && !buttons[c].secondary {
+                self.secondary[c] = false;
+            }
+            if cap[c].secondary && buttons[c].secondary {
+                self.secondary[c] = true;
+            }
+            if self.secondary[c] {
+                cap[c].secondary = true;
+            }
+
+            if self.grip[c] && buttons[c].grip <= 0.30 {
+                self.grip[c] = false;
+            }
+            if cap[c].grip && buttons[c].grip > 0.30 {
+                self.grip[c] = true;
+            }
+            if self.grip[c] {
+                cap[c].grip = true;
+                cap[c].suppress_hotbar_wheel = true;
+            }
+        }
+    }
 }
 
 static IM_STATE: OnceLock<Mutex<ImmersiveState>> = OnceLock::new();
 static TOUCH_ACTIVE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static TICK_TOUCH: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static FRAME_TOUCH: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 static BAG_REACH: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 static BAG_GRIP_HELD: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-static OFF_CLOSED_HOLD: AtomicBool = AtomicBool::new(false);
+static CLOSED_HOLD: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static IMC_GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LASER_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BOOK_PAGE_ATOMIC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -252,8 +317,38 @@ fn im_state() -> std::sync::MutexGuard<'static, ImmersiveState> {
 }
 
 fn sync_touch_atomics(touch: [bool; 2]) {
-    TOUCH_ACTIVE[0].store(touch[0], Ordering::Relaxed);
-    TOUCH_ACTIVE[1].store(touch[1], Ordering::Relaxed);
+    for c in 0..2 {
+        TICK_TOUCH[c].store(touch[c], Ordering::Relaxed);
+        let merged = touch[c] || FRAME_TOUCH[c].load(Ordering::Relaxed);
+        if TOUCH_ACTIVE[c].load(Ordering::Relaxed) != merged {
+            TOUCH_ACTIVE[c].store(merged, Ordering::Relaxed);
+        }
+    }
+}
+
+fn sync_frame_touch_atomics(touch: [bool; 2]) {
+    for c in 0..2 {
+        if FRAME_TOUCH[c].load(Ordering::Relaxed) != touch[c] {
+            FRAME_TOUCH[c].store(touch[c], Ordering::Relaxed);
+        }
+        let merged = touch[c] || TICK_TOUCH[c].load(Ordering::Relaxed);
+        if TOUCH_ACTIVE[c].load(Ordering::Relaxed) != merged {
+            TOUCH_ACTIVE[c].store(merged, Ordering::Relaxed);
+        }
+    }
+}
+
+fn set_closed_hold(c: usize, held: bool) {
+    CLOSED_HOLD[c].store(held, Ordering::Relaxed);
+    im_state().closed_hold[c] = held;
+}
+
+/// Clears 90 Hz frame release guards when headset tracking stops or resets.
+pub(super) fn vr_immersive_reset_frame_guards() {
+    if IMC_GUARD_ACTIVE.swap(false, Ordering::Relaxed) {
+        im_state().guards = ReleaseGuards::default();
+    }
+    sync_frame_touch_atomics([false; 2]);
 }
 
 fn sync_bag_atomics(reach: [bool; 2], grip_held: [bool; 2]) {
@@ -868,6 +963,16 @@ fn next_chest_page(page: usize, size: usize) -> Option<usize> {
     (pages > 1).then(|| (page + 1) % pages)
 }
 
+/// Returns `hit` when an output slot holds an item, or `0.0` when empty so it never blocks inputs.
+fn output_slot_hit(occupied: bool, hit: f64) -> f64 {
+    if occupied { hit } else { 0.0 }
+}
+
+/// Emits the crafting `Clear` pseudo-slot (`750`) only when at least one grid input is occupied.
+fn should_emit_crafting_clear(any_input_occupied: bool) -> bool {
+    any_input_occupied
+}
+
 /// Bitmask entry for crafting input slots that support click-and-hold drag placement.
 fn crafting_drag_bit(kind: Container, slot: usize) -> Option<u16> {
     let ok = matches!(
@@ -1329,7 +1434,7 @@ impl Game<'_> {
         if !im_active() || !im_on(Im::Bag) {
             return false;
         }
-        let captured = headset::captured_buttons();
+        let captured = self.pad.headset.wrist_captured;
         if !bag_grip_allowed(
             true,
             self.pad_in_menu() || headset::menu(),
@@ -1380,7 +1485,12 @@ impl Game<'_> {
             self.tick_hit.set(saved);
             return Ok(());
         }
+        // Clear any leftover swing/destroy flag during the singleplayer open call so a recent
+        // swing never aborts opening a Crafting Table or station.
+        let saved_destroying = self.clicks.destroying.active;
+        self.clicks.destroying.active = false;
         let r = self.use_with_hand();
+        self.clicks.destroying.active = saved_destroying;
         self.tick_hit.set(saved);
         r
     }
@@ -1535,22 +1645,31 @@ impl Game<'_> {
                 || BAG_REACH[1].load(Ordering::Relaxed)
                 || BAG_GRIP_HELD[0].load(Ordering::Relaxed)
                 || BAG_GRIP_HELD[1].load(Ordering::Relaxed);
-            if had_open || had_touch || had_bag || OFF_CLOSED_HOLD.load(Ordering::Relaxed) {
+            if had_open
+                || had_touch
+                || had_bag
+                || CLOSED_HOLD[0].load(Ordering::Relaxed)
+                || CLOSED_HOLD[1].load(Ordering::Relaxed)
+            {
                 let mut s = im_state();
                 s.grabbed.clear();
                 s.touch = [false; 2];
+                s.last_trigger = [false; 2];
+                s.last_act = [false; 2];
                 s.craft_drag_seen = [0; 2];
                 s.craft_drag_open = None;
                 s.laser_drag_seen = 0;
                 s.laser_drag_open = None;
-                s.off_closed_hold = false;
+                s.closed_hold = [false; 2];
                 s.bag_reach = [false; 2];
                 s.last_bag_grip = [false; 2];
                 s.bag_grip_held = [false; 2];
                 drop(s);
+                sync_frame_touch_atomics([false; 2]);
                 sync_touch_atomics([false; 2]);
                 sync_bag_atomics([false; 2], [false; 2]);
-                OFF_CLOSED_HOLD.store(false, Ordering::Relaxed);
+                CLOSED_HOLD[0].store(false, Ordering::Relaxed);
+                CLOSED_HOLD[1].store(false, Ordering::Relaxed);
                 LASER_DRAG_ACTIVE.store(false, Ordering::Relaxed);
             }
             if let Some(o) = take_open() {
@@ -2228,7 +2347,8 @@ impl Game<'_> {
                         } else {
                             dl / (dl + dr)
                         } as f32;
-                        self.vr_container_press(o, if next { 741 } else { 740 }, c);
+                        let mut close_now = false;
+                        self.vr_container_press(o, if next { 741 } else { 740 }, c, false, &mut close_now);
                         if let Some((at, _)) = TURN.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
                         {
                             *at -= std::time::Duration::from_secs_f32(p.clamp(0.0, 0.99));
@@ -2370,7 +2490,13 @@ impl Game<'_> {
                             *open = None;
                             self.close_container();
                         } else if open.is_none() {
-                            self.vr_container_act(open, c, None, Some((pos, Container::Chest)))?;
+                            self.vr_container_act(
+                                open,
+                                c,
+                                None,
+                                Some((pos, Container::Chest)),
+                                false,
+                            )?;
                         }
                         rumble(c, 250);
                     }
@@ -2615,7 +2741,7 @@ impl Game<'_> {
             }
             if rising || openness >= 0.9 {
                 if !is_open && open.is_none() {
-                    self.vr_container_act(open, c, None, Some((pos, Container::Chest)))?;
+                    self.vr_container_act(open, c, None, Some((pos, Container::Chest)), false)?;
                 }
             } else if is_open {
                 *open = None;
@@ -2742,7 +2868,7 @@ impl Game<'_> {
             at[1].floor() as i32,
             at[2].floor() as i32,
         ));
-        let looked = self.vr_desktop_slot(slots);
+        let looked = self.vr_hand_slot(0, slots);
         let data = self.vr_immersive_data();
         let hands = data.map(|d| [im_ctrl_pos(&d, 0), im_ctrl_pos(&d, 1)]);
         let hovered = |s: &Slot| {
@@ -3211,23 +3337,42 @@ impl Game<'_> {
                 let (x, y) = (ccw_v(pf), [-pf[0], 0.0, -pf[2]]);
                 let mut v: Vec<_> = (0..9)
                     .map(|i| {
+                        let g = grid(i, 3.0 / 16.0);
                         slot(
                             100 + i,
-                            on_top(x, y, grid(i, 3.0 / 16.0)),
-                            f64::from(CRAFTING) / 1.5,
+                            on_top(x, y, [g[0], g[1], 0.065]),
+                            0.165,
                             CRAFTING,
                             Look::Flat(pf),
                             true,
                         )
                     })
                     .collect();
-                // The result: half a block up, spinning, three times the size.
+                // Output floats well above the 3x3 grid and has hitbox 0.0 when empty.
                 v.push(slot(
                     200,
-                    on_top(x, y, [0.0, 0.0, 0.5]),
-                    f64::from(CRAFTING) * 1.5,
-                    CRAFTING * 3.0,
+                    on_top(x, y, [0.0, 0.0, 0.42]),
+                    output_slot_hit(self.slot_view(200).is_some(), 0.26),
+                    CRAFTING * 2.4,
                     Look::Spin,
+                    false,
+                ));
+                if should_emit_crafting_clear((100..=108).any(|id| self.slot_view(id).is_some())) {
+                    v.push(slot(
+                        750,
+                        on_top(x, y, [-0.42, -0.42, 0.14]),
+                        0.14,
+                        0.12,
+                        Look::Face,
+                        false,
+                    ));
+                }
+                v.push(slot(
+                    751,
+                    on_top(x, y, [0.42, -0.42, 0.14]),
+                    0.12,
+                    0.10,
+                    Look::Face,
                     false,
                 ));
                 v
@@ -3274,12 +3419,20 @@ impl Game<'_> {
                     v.push(slot(
                         302,
                         on_face(bf, [o[0], o[1], z]),
-                        h,
+                        output_slot_hit(output, h),
                         FURNACE,
                         Look::Upright(bf),
                         false,
                     ));
                 }
+                v.push(slot(
+                    751,
+                    on_face(bf, [0.42, 0.42, z + 0.08]),
+                    0.12,
+                    0.10,
+                    Look::Face,
+                    false,
+                ));
                 v
             }
             Container::Brewing => {
@@ -3309,7 +3462,22 @@ impl Game<'_> {
                 vec![
                     slot(600, on_top(x, bf, [0.0, -1.0 / 3.0, 0.0]), h, ANVIL, look, true),
                     slot(601, on_top(x, bf, [0.0, 0.0, 0.0]), h, ANVIL, look, true),
-                    slot(650, on_top(x, bf, [0.0, 1.0 / 3.0, 0.0]), h, ANVIL, look, false),
+                    slot(
+                        650,
+                        on_top(x, bf, [0.0, 1.0 / 3.0, 0.0]),
+                        output_slot_hit(self.slot_view(650).is_some(), h),
+                        ANVIL,
+                        look,
+                        false,
+                    ),
+                    slot(
+                        751,
+                        on_top(x, bf, [0.42, -0.42, 0.14]),
+                        0.12,
+                        0.10,
+                        Look::Face,
+                        false,
+                    ),
                 ]
             }
             Container::Smithing => {
@@ -3330,9 +3498,17 @@ impl Game<'_> {
                 v.push(slot(
                     650,
                     on_top(x, y, [0.0, 0.0, 0.5]),
-                    h,
+                    output_slot_hit(self.slot_view(650).is_some(), h),
                     ANVIL * 1.5,
                     Look::Spin,
+                    false,
+                ));
+                v.push(slot(
+                    751,
+                    on_top(x, y, [0.42, -0.42, 0.14]),
+                    0.12,
+                    0.10,
+                    Look::Face,
                     false,
                 ));
                 v
@@ -3378,7 +3554,7 @@ impl Game<'_> {
                     slot(
                         650,
                         at([0.0, 0.125, -0.125]),
-                        h * 1.5,
+                        output_slot_hit(self.slot_view(650).is_some(), h * 1.5),
                         GRINDSTONE * 2.0,
                         rlook,
                         false,
@@ -3614,30 +3790,143 @@ impl Game<'_> {
         }
     }
 
+    /// 90 Hz per-frame hover, laser ray lengths, and zero-leak release-neutral button capture.
+    /// Reads `self.pad.headset.wrist_captured` directly so ImmersiveMC never masks itself.
+    pub(super) fn vr_immersive_frame_update(
+        &mut self,
+    ) -> ([horizon_hooks::vr::VrCapturedButtons; 2], [Option<f32>; 2]) {
+        use horizon_hooks::vr::VrCapturedButtons;
+        let mut imc_cap = [VrCapturedButtons::default(); 2];
+        let mut ray_lengths = [None; 2];
+        let idle = !im_active()
+            || self.pad_in_menu()
+            || self.pad.headset.wrist_overlay_active
+            || self.screen != super::Screen::Playing
+            || self.spectator();
+        if idle {
+            sync_frame_touch_atomics([false; 2]);
+            if IMC_GUARD_ACTIVE.load(Ordering::Relaxed) {
+                let buttons = headset::hand_buttons();
+                let mut s = im_state();
+                s.guards.update(&mut imc_cap, buttons);
+                IMC_GUARD_ACTIVE.store(s.guards.any_armed(), Ordering::Relaxed);
+            }
+            return (imc_cap, [None; 2]);
+        }
+        let Some(data) = self.vr_immersive_data() else {
+            sync_frame_touch_atomics([false; 2]);
+            if IMC_GUARD_ACTIVE.load(Ordering::Relaxed) {
+                let buttons = headset::hand_buttons();
+                let mut s = im_state();
+                s.guards.update(&mut imc_cap, buttons);
+                IMC_GUARD_ACTIVE.store(s.guards.any_armed(), Ordering::Relaxed);
+            }
+            return (imc_cap, [None; 2]);
+        };
+        let open = open_now();
+        let crouch_down = self.player.as_ref().is_some_and(|p| p.shift_key_down);
+        let bypass = crouch_down && im_settings().crouch == Crouch::Bypass;
+        let mut frame_touch = [false; 2];
+        if !bypass {
+            let wrist_cap = self.pad.headset.wrist_captured;
+            let buttons = headset::hand_buttons();
+            let radial_shown = self.vr_radial_shown();
+            let hands = [im_ctrl_pos(&data, 0), im_ctrl_pos(&data, 1)];
+            let (slots, allow_main_laser) = if let Some(o) = open {
+                (self.vr_container_layout(o), im_settings().right_click_vr)
+            } else {
+                (Vec::new(), false)
+            };
+            let mut any_slot_hover = false;
+            for c in 0..2 {
+                let hand_blocked = wrist_cap[c].suppress_touch
+                    || wrist_cap[c].trigger
+                    || radial_shown
+                    || self.vr_hotbar_wheel_open(c)
+                    || self.visor_keyboard_hand_over(c == 1);
+                if hand_blocked {
+                    continue;
+                }
+                let h = hands[c];
+                let phys_slot = open
+                    .and_then(|_| slots.iter().find(|s| s.contains_point(h)).map(|s| s.id));
+                let laser_hit =
+                    if phys_slot.is_none() && open.is_some() && (c == 1 || allow_main_laser) {
+                        self.vr_hand_slot_hit(c, &slots)
+                    } else {
+                        None
+                    };
+                if let Some((_, t)) = laser_hit {
+                    ray_lengths[c] = Some(t);
+                }
+                if phys_slot.is_some() || laser_hit.is_some() {
+                    any_slot_hover = true;
+                    imc_cap[c].trigger = true;
+                    if c == 0 {
+                        imc_cap[0].secondary = true;
+                    }
+                    frame_touch[c] = true;
+                } else {
+                    let block = h.map(|v| v.floor() as i32);
+                    let state = self.world.block(block[0], block[1], block[2]);
+                    let bname = &self.res.facts().get(state).name;
+                    if vr_container_kind(bname).is_some() && !lid_block(bname) {
+                        imc_cap[c].trigger = true;
+                        frame_touch[c] = true;
+                    }
+                }
+            }
+            if any_slot_hover && !wrist_cap[0].grip && buttons[0].grip > 0.5 {
+                imc_cap[0].grip = true;
+                imc_cap[0].suppress_hotbar_wheel = true;
+            }
+        }
+        sync_frame_touch_atomics(frame_touch);
+        let any_cap = imc_cap
+            .iter()
+            .any(|c| c.trigger || c.secondary || c.grip || c.suppress_hotbar_wheel);
+        if any_cap || IMC_GUARD_ACTIVE.load(Ordering::Relaxed) {
+            let buttons = headset::hand_buttons();
+            let mut s = im_state();
+            s.guards.update(&mut imc_cap, buttons);
+            IMC_GUARD_ACTIVE.store(s.guards.any_armed(), Ordering::Relaxed);
+        }
+        (imc_cap, ray_lengths)
+    }
+
     /// The container immersives' tick: a hand in the block with the trigger opens it hidden;
-    /// a hand in a slot with the trigger swaps the held item with it (`sendSwapPacket` and each
-    /// handler's `swap`, done with vanilla menu clicks).
+    /// a hand in a slot with the trigger (`RT`/`B` on main, `LT` on off) places/takes/drags.
     fn vr_container_tick(&mut self, data: VrData) -> horizon_client::Result<()> {
         let hands = [im_ctrl_pos(&data, 0), im_ctrl_pos(&data, 1)];
         let buttons = headset::hand_buttons();
-        let captured = headset::captured_buttons();
+        // Always read raw hook captures (never `headset::captured_buttons()`) so ImmersiveMC
+        // never masks its own trigger, B, or grip inputs.
+        let wrist_cap = self.pad.headset.wrist_captured;
         let vr_settings = headset::settings();
         let wrist_active = self.pad.headset.wrist_overlay_active;
         let radial_shown = self.vr_radial_shown();
         let radial_triggers = self.vr_radial_triggers();
-        let now = [0, 1].map(|c| !captured[c].trigger && !radial_triggers[c] && buttons[c].trigger > 0.5);
+        let trig_now =
+            [0, 1].map(|c| !wrist_cap[c].trigger && !radial_triggers[c] && buttons[c].trigger > 0.5);
+        let act_down = [
+            trig_now[0] || (!wrist_cap[0].secondary && buttons[0].secondary),
+            trig_now[1],
+        ];
+        let shift = (!wrist_cap[0].grip && buttons[0].grip > 0.5) || self.has_shift_down();
         let grip = [0, 1].map(|c| {
-            !captured[c].grip
-                && !captured[c].suppress_hotbar_wheel
+            !wrist_cap[c].grip
+                && !wrist_cap[c].suppress_hotbar_wheel
                 && !wrist_active
                 && !radial_shown
                 && buttons[c].grip > 0.5
         });
-        let (last, last_grip, mut bag_grip_held) = {
+        let (last_trig, last_act, last_grip, mut bag_grip_held) = {
             let mut s = im_state();
-            let l = s.last_trigger;
-            s.prev_trigger = l;
-            s.last_trigger = now;
+            let lt = s.last_trigger;
+            let la = s.last_act;
+            s.prev_trigger = lt;
+            s.last_trigger = trig_now;
+            s.last_act = act_down;
             let lg = s.last_bag_grip;
             s.last_bag_grip = grip;
             for c in 0..2 {
@@ -3645,59 +3934,67 @@ impl Game<'_> {
                     s.bag_grip_held[c] = false;
                 }
             }
-            (l, lg, s.bag_grip_held)
+            (lt, la, lg, s.bag_grip_held)
         };
-        let mut open = self.vr_container_still(open_now(), im_hmd_pos(&data));
-        self.vr_gesture_tick(hands, now, &mut open)?;
-        let slots = open.map(|o| self.vr_container_layout(o)).unwrap_or_default();
-        let im = im_settings();
-        let bypass = bypassed(self);
         let use_down = horizon_client_input::vr_bindings::uncaptured_buttons(
             &vr_settings,
             "questBindUse",
             buttons,
-            captured,
+            wrist_cap,
         ) > 0.5;
         let off_use_down = horizon_client_input::vr_bindings::uncaptured_buttons(
             &vr_settings,
             "questBindOffUse",
             buttons,
-            captured,
+            wrist_cap,
         ) > 0.5;
+        if !use_down && !buttons[0].secondary {
+            set_closed_hold(0, false);
+        }
+        if !off_use_down {
+            set_closed_hold(1, false);
+        }
+        // Strict Wrist Watch priority: skip all ImmersiveMC clicks, opens, and drags while active.
+        if wrist_active {
+            let mut s = im_state();
+            s.touch = [false; 2];
+            s.craft_drag_seen = [0; 2];
+            s.craft_drag_open = None;
+            s.laser_drag_seen = 0;
+            s.laser_drag_open = None;
+            s.bag_reach = [false; 2];
+            s.bag_grip_held = [false; 2];
+            drop(s);
+            sync_touch_atomics([false; 2]);
+            sync_bag_atomics([false; 2], [false; 2]);
+            LASER_DRAG_ACTIVE.store(false, Ordering::Relaxed);
+            return Ok(());
+        }
+        let mut open = self.vr_container_still(open_now(), im_hmd_pos(&data));
+        self.vr_gesture_tick(hands, trig_now, &mut open)?;
+        let slots = open.map(|o| self.vr_container_layout(o)).unwrap_or_default();
+        let im = im_settings();
+        let bypass = bypassed(self);
         let cur_open = open.map(|o| (o.pos, o.kind));
-        let (mut drag_seen, mut drag_open, mut laser_seen, laser_open, mut last_back) = {
+        let (mut drag_seen, mut drag_open, mut last_back) = {
             let mut s = im_state();
             if s.craft_drag_open != cur_open {
                 s.craft_drag_seen = [0; 2];
                 s.craft_drag_open = cur_open;
-            }
-            if s.laser_drag_open != cur_open {
-                s.laser_drag_seen = 0;
-                s.laser_drag_open = cur_open;
             }
             if !use_down {
                 s.laser_drag_seen = 0;
                 s.laser_drag_open = None;
                 set_cooldown_until(None);
             }
-            if !off_use_down {
-                s.off_closed_hold = false;
-                OFF_CLOSED_HOLD.store(false, Ordering::Relaxed);
-            }
-            (
-                s.craft_drag_seen,
-                s.craft_drag_open,
-                s.laser_drag_seen,
-                s.laser_drag_open,
-                s.bag_reach,
-            )
+            (s.craft_drag_seen, s.craft_drag_open, s.bag_reach)
         };
         let mut touch = [false; 2];
         let mut acts = Vec::new();
         for c in 0..2 {
             let h = hands[c];
-            let hand_blocked = captured[c].suppress_touch
-                || captured[c].trigger
+            let hand_blocked = wrist_cap[c].suppress_touch
+                || wrist_cap[c].trigger
                 || self.vr_gui_owns_hand(c)
                 || self.vr_hotbar_wheel_open(c);
             let phys_slot = (!hand_blocked)
@@ -3723,7 +4020,7 @@ impl Game<'_> {
                 wrist_active,
                 radial_shown,
                 self.vr_hotbar_wheel_open(c),
-                captured,
+                wrist_cap,
                 c,
             );
             let back = c == bag_hand
@@ -3731,13 +4028,13 @@ impl Game<'_> {
                 && phys_slot.is_none()
                 && on_block.is_none()
                 && bag_reach_zone(im.reach, im_hmd_pos(&data), im_hmd_dir(&data), h);
-            let laser_slot = if c == 1
-                && !hand_blocked
+            let laser_slot = if !hand_blocked
                 && phys_slot.is_none()
                 && !back
                 && open.is_some()
+                && (c == 1 || im.right_click_vr)
             {
-                self.vr_hand_slot(1, &slots)
+                self.vr_hand_slot(c, &slots)
             } else {
                 None
             };
@@ -3759,7 +4056,7 @@ impl Game<'_> {
                 drag_seen[c] = 0;
                 continue;
             }
-            if !now[c] {
+            if !act_down[c] {
                 drag_seen[c] = 0;
             }
             let bag_press = if im.bag_trigger {
@@ -3797,53 +4094,44 @@ impl Game<'_> {
                 rumble(c, 350);
             }
             let (hand_slot, _) = self.vr_immersive_hand_slot(c);
-            if now[c] && !last[c] {
+            if let Some(s) = slot {
+                if act_down[c] && !last_act[c] {
+                    if let Some(o) = open
+                        && let Some(bit) = crafting_drag_bit(o.kind, s)
+                        && self.slot_view(hand_slot).is_some()
+                    {
+                        drag_seen[c] = bit;
+                        drag_open = Some((o.pos, o.kind));
+                    } else {
+                        drag_seen[c] = 0;
+                    }
+                    acts.push((c, Some(s), None));
+                } else if act_down[c]
+                    && last_act[c]
+                    && let Some(o) = open
+                    && drag_open == Some((o.pos, o.kind))
+                    && drag_seen[c] != 0
+                    && let Some(bit) = crafting_drag_bit(o.kind, s)
+                    && drag_seen[c] & bit == 0
+                    && self.slot_view(hand_slot).is_some()
+                {
+                    drag_seen[c] |= bit;
+                    acts.push((c, Some(s), None));
+                }
+            } else if trig_now[c] && !last_trig[c] {
+                drag_seen[c] = 0;
                 if let Some(hit) = direct {
-                    drag_seen[c] = 0;
                     self.vr_use_on(hit, if c == 0 { Hand::Main } else { Hand::Off })?;
                     rumble(c, 250);
                     continue;
                 }
-                if let (Some(o), Some(s)) = (open, slot)
-                    && let Some(bit) = crafting_drag_bit(o.kind, s)
-                    && self.slot_view(hand_slot).is_some()
-                {
-                    drag_seen[c] = bit;
-                    drag_open = Some((o.pos, o.kind));
-                } else {
-                    drag_seen[c] = 0;
+                if on_block.is_some() {
+                    acts.push((c, None, on_block));
                 }
-                acts.push((c, slot, on_block));
-            } else if now[c]
-                && last[c]
-                && let (Some(o), Some(s)) = (open, slot)
-                && drag_open == Some((o.pos, o.kind))
-                && drag_seen[c] != 0
-                && let Some(bit) = crafting_drag_bit(o.kind, s)
-                && drag_seen[c] & bit == 0
-                && self.slot_view(hand_slot).is_some()
-            {
-                drag_seen[c] |= bit;
-                acts.push((c, Some(s), None));
             }
         }
-        // Main-hand laser + held `questBindUse` drag across crafting input slots (no 400 ms wait).
-        if !bypass
-            && im.right_click_vr
-            && use_down
-            && laser_seen != 0
-            && let Some(o) = open
-            && laser_open == Some((o.pos, o.kind))
-            && let Some(s) = self.vr_desktop_slot(&slots)
-            && let Some(bit) = crafting_drag_bit(o.kind, s)
-            && laser_seen & bit == 0
-            && self.slot_view(self.selected).is_some()
-        {
-            laser_seen |= bit;
-            acts.push((0, Some(s), None));
-        }
         for (c, slot, on_block) in acts {
-            self.vr_container_act(&mut open, c, slot, on_block)?;
+            self.vr_container_act(&mut open, c, slot, on_block, shift)?;
         }
         set_open(open);
         {
@@ -3862,22 +4150,12 @@ impl Game<'_> {
             } else {
                 None
             };
-            s.laser_drag_seen = if final_open == laser_open {
-                laser_seen
-            } else {
-                0
-            };
-            s.laser_drag_open = if final_open == laser_open {
-                laser_open
-            } else {
-                None
-            };
-            let l_active = s.laser_drag_seen != 0;
-            drop(s);
-            sync_touch_atomics(touch);
-            sync_bag_atomics(last_back, bag_grip_held);
-            LASER_DRAG_ACTIVE.store(l_active, Ordering::Relaxed);
+            s.laser_drag_seen = 0;
+            s.laser_drag_open = None;
         }
+        sync_touch_atomics(touch);
+        sync_bag_atomics(last_back, bag_grip_held);
+        LASER_DRAG_ACTIVE.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -3982,19 +4260,27 @@ impl Game<'_> {
         LASER_DRAG_ACTIVE.store(false, Ordering::Relaxed);
     }
 
-    /// A press (hand `c`'s trigger, or without VR the use key) on a slot or on a container block.
+    /// A press (hand `c`'s trigger/B, or without VR the use key) on a slot or on a container block.
     fn vr_container_act(
         &mut self,
         open: &mut Option<Open>,
         c: usize,
         slot: Option<usize>,
         on_block: Option<([i32; 3], Container)>,
+        shift: bool,
     ) -> horizon_client::Result<()> {
         match (slot, on_block) {
             (Some(s), _) => {
-                if let Some(o) = open.as_mut()
-                    && self.vr_container_press(o, s, c)
-                {
+                let mut close_now = false;
+                let acted = if let Some(o) = open.as_mut() {
+                    self.vr_container_press(o, s, c, shift, &mut close_now)
+                } else {
+                    false
+                };
+                if close_now && let Some(o) = open.take() {
+                    self.vr_close_open_immersive(o);
+                }
+                if acted {
                     rumble(c, 250);
                 }
             }
@@ -4086,87 +4372,47 @@ impl Game<'_> {
         Some((eye, [-y.sin() * p.cos(), -p.sin(), y.cos() * p.cos()]))
     }
 
-    /// The slot hand `c`'s laser (or desktop look) points at, nearest first.
-    fn vr_hand_slot(&self, c: usize, slots: &[Slot]) -> Option<usize> {
+    /// The slot hand `c`'s laser (or desktop look) points at, nearest first, with hit distance `t`.
+    fn vr_hand_slot_hit(&self, c: usize, slots: &[Slot]) -> Option<(usize, f32)> {
         let (o, d) = self.vr_hand_ray(c)?;
         slots
             .iter()
             .filter_map(|s| s.ray_hit(o, d, 5.0).map(|t| (t, s.id)))
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|x| x.1)
+            .map(|(t, id)| (id, t as f32))
     }
 
-    /// The slot the desktop look (or VR main-hand laser) points at, nearest first.
-    fn vr_desktop_slot(&self, slots: &[Slot]) -> Option<usize> {
-        self.vr_hand_slot(0, slots)
+    /// The slot hand `c`'s laser (or desktop look) points at, nearest first.
+    fn vr_hand_slot(&self, c: usize, slots: &[Slot]) -> Option<usize> {
+        self.vr_hand_slot_hit(c, slots).map(|(id, _)| id)
     }
 
-    /// Offhand use hook (`c06e768` anti-double-window close): if pointing at the active
-    /// ImmersiveMC station, close it without opening a vanilla window on top; if pointing at a
-    /// different container, close the active ImmersiveMC station first so the vanilla window
-    /// opens cleanly without stacking.
-    #[allow(dead_code)]
-    pub(crate) fn vr_immersive_offhand_use_hook(&mut self) -> bool {
+    /// Unified use hook for both `Hand::Main` (`B` / desktop right-click) and `Hand::Off` (`LT`):
+    /// - Never closes an open station when pointing at a slot (leaves slot clicks to
+    ///   `vr_container_tick` in VR, or handles them directly on desktop).
+    /// - Clicking the same open block cycles multi-page containers or closes the station cleanly.
+    /// - Clicking a supported ImmersiveMC block opens it; clicking a different vanilla menu block
+    ///   closes the active station first so windows never stack.
+    pub(crate) fn vr_immersive_use_hook(&mut self, hand: Hand) -> horizon_client::Result<bool> {
         if OWN_USE.load(Ordering::Relaxed)
             || !im_active()
             || self.screen != super::Screen::Playing
-            || !headset::active()
+            || self.pad.headset.wrist_overlay_active
         {
-            return false;
+            return Ok(false);
         }
-        if OFF_CLOSED_HOLD.load(Ordering::Relaxed) {
-            return true;
-        }
-        let Some(o) = open_now() else {
-            return false;
-        };
-        let hit = self
-            .vr_hand_ray(1)
-            .and_then(|(origin, dir)| self.clip_targeting_ray(origin, dir, self.block_reach));
-        let same_block = hit.is_some_and(|h| self.vr_same_container_block(o, h.pos));
-        let same_slot = !same_block
-            && o.kind != Container::Bag
-            && self.vr_hand_slot(1, &self.vr_container_layout(o)).is_some();
-        if same_block || same_slot {
-            self.vr_close_open_immersive(o);
-            im_state().off_closed_hold = true;
-            OFF_CLOSED_HOLD.store(true, Ordering::Relaxed);
-            rumble(1, 250);
-            return true;
-        }
-        if hit.is_some_and(|h| is_vanilla_menu_block(&self.vr_block_name(h.pos))) {
-            self.vr_close_open_immersive(o);
-            return false;
-        }
-        false
-    }
-
-    /// `use_with_hand`'s first word (ImmersiveMC's `ClientLogicSubscriber.onClick`): true when
-    /// an immersive took the use. Without VR: a slot looked at is pressed, and a supported block
-    /// opens as an immersive (crouching keeps its own use). In VR, the laser's use on one does so
-    /// only with "Disable Vanilla Interactions" or "Right Click Interactions in VR".
-    #[allow(dead_code)]
-    pub(crate) fn vr_immersive_use_hook(&mut self) -> horizon_client::Result<bool> {
-        if OWN_USE.load(Ordering::Relaxed)
-            || !im_active()
-            || self.screen != super::Screen::Playing
-        {
+        let crouch = self.player.as_ref().is_some_and(|p| p.shift_key_down);
+        let im = im_settings();
+        if crouch && im.crouch == Crouch::Bypass {
             return Ok(false);
         }
         let desktop = !headset::active();
-        let crouch = self.player.as_ref().is_some_and(|p| p.shift_key_down);
-        let im = im_settings();
-        if !desktop && !im.disable_vanilla && !im.right_click_vr
-            || crouch && im.crouch != Crouch::None
-        {
-            return Ok(false);
-        }
-        if !desktop && LASER_DRAG_ACTIVE.load(Ordering::Relaxed) {
+        let c = usize::from(hand == Hand::Off);
+        if !desktop && CLOSED_HOLD[c].load(Ordering::Relaxed) {
             return Ok(true);
         }
         let now = std::time::Instant::now();
-        // `handleRightClick` returns the cooldown while it runs: the use is still taken.
-        if COOLDOWN_ACTIVE.load(Ordering::Acquire) {
+        if desktop && COOLDOWN_ACTIVE.load(Ordering::Acquire) {
             let mut cd = COOLDOWN_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
             if cd.is_some_and(|t| now < t) {
                 return Ok(true);
@@ -4174,46 +4420,89 @@ impl Game<'_> {
             *cd = None;
             COOLDOWN_ACTIVE.store(false, Ordering::Release);
         }
-        let took = self.vr_immersive_take(desktop)?;
-        if took {
-            set_cooldown_until(Some(now + std::time::Duration::from_millis(400)));
-        }
-        Ok(took)
-    }
-
-    fn vr_immersive_take(&mut self, desktop: bool) -> horizon_client::Result<bool> {
         let mut open = open_now();
-        let im = im_settings();
-        if (desktop || im.right_click_vr)
-            && let Some(o) = open
-            && let Some(s) = self.vr_desktop_slot(&self.vr_container_layout(o))
-        {
-            if !desktop
-                && let Some(bit) = crafting_drag_bit(o.kind, s)
-                && self.slot_view(self.selected).is_some()
-            {
-                let mut st = im_state();
-                st.laser_drag_seen = bit;
-                st.laser_drag_open = Some((o.pos, o.kind));
-                drop(st);
-                LASER_DRAG_ACTIVE.store(true, Ordering::Relaxed);
+        if let Some(o) = open {
+            if let Some(s) = self.vr_hand_slot(c, &self.vr_container_layout(o)) {
+                if desktop {
+                    let shift = self.has_shift_down();
+                    self.vr_container_act(&mut open, 0, Some(s), None, shift)?;
+                    set_open(open);
+                    set_cooldown_until(Some(now + std::time::Duration::from_millis(400)));
+                }
+                return Ok(true);
             }
-            self.vr_container_act(&mut open, 0, Some(s), None)?;
-            set_open(open);
-            return Ok(true);
+            let hit = self
+                .vr_hand_ray(c)
+                .and_then(|(origin, dir)| self.clip_targeting_ray(origin, dir, self.block_reach));
+            let Some(hit) = hit else {
+                return Ok(false);
+            };
+            if self.vr_same_container_block(o, hit.pos) {
+                if o.kind == Container::Chest
+                    && let Some(page) = next_chest_page(o.page, self.open_container_size())
+                {
+                    set_open(Some(Open { page, ..o }));
+                } else {
+                    self.vr_close_open_immersive(o);
+                }
+                if !desktop {
+                    set_closed_hold(c, true);
+                    rumble(c, 250);
+                } else {
+                    set_cooldown_until(Some(now + std::time::Duration::from_millis(400)));
+                }
+                return Ok(true);
+            }
+            let bname = self.vr_block_name(hit.pos);
+            if let Some(kind) = vr_container_kind(&bname)
+                && (desktop || im.disable_vanilla)
+                && (desktop || !lid_block(&bname) || im.right_click_chest)
+            {
+                self.vr_container_act(&mut open, c, None, Some((hit.pos, kind)), false)?;
+                set_open(open);
+                if !desktop {
+                    set_closed_hold(c, true);
+                } else {
+                    set_cooldown_until(Some(now + std::time::Duration::from_millis(400)));
+                }
+                return Ok(true);
+            }
+            if is_vanilla_menu_block(&bname) {
+                self.vr_close_open_immersive(o);
+                return Ok(false);
+            }
+            return Ok(false);
         }
-        // In VR only `disableVanillaInteractions` makes the laser open the block itself.
         if !desktop && !im.disable_vanilla {
             return Ok(false);
         }
-        let Some(hit) = self.pick() else {
+        let hit = if desktop {
+            self.pick()
+        } else {
+            self.vr_hand_ray(c)
+                .and_then(|(origin, dir)| self.clip_targeting_ray(origin, dir, self.block_reach))
+        };
+        let Some(hit) = hit else {
             return Ok(false);
         };
-        let Some(kind) = vr_container_kind(&self.vr_block_name(hit.pos)) else {
+        let bname = self.vr_block_name(hit.pos);
+        let Some(kind) = vr_container_kind(&bname) else {
             return Ok(false);
         };
-        self.vr_container_act(&mut open, 0, None, Some((hit.pos, kind)))?;
+        let chest_or_barrel = matches!(
+            bname.trim_start_matches("minecraft:"),
+            "chest" | "trapped_chest" | "ender_chest" | "barrel"
+        );
+        if chest_or_barrel && !desktop && !im.right_click_chest {
+            return Ok(false);
+        }
+        self.vr_container_act(&mut open, c, None, Some((hit.pos, kind)), false)?;
         set_open(open);
+        if !desktop {
+            set_closed_hold(c, true);
+        } else {
+            set_cooldown_until(Some(now + std::time::Duration::from_millis(400)));
+        }
         Ok(true)
     }
 
@@ -4300,8 +4589,31 @@ impl Game<'_> {
         Some((pages, page))
     }
 
+    /// Returns every occupied crafting grid slot (`100..=108`) to inventory via `QuickMove`.
+    fn vr_clear_crafting_grid(&mut self) -> bool {
+        use horizon_client::menu::Input;
+        let ops: Vec<_> = (100..=108)
+            .filter(|&id| self.slot_view(id).is_some())
+            .map(|id| (Some(id), 0, Input::QuickMove))
+            .collect();
+        if ops.is_empty() {
+            return false;
+        }
+        let screen = std::mem::replace(&mut self.screen, super::Screen::Inventory);
+        let ok = self.menu_ops(&ops);
+        self.screen = screen;
+        ok
+    }
+
     /// A trigger on a slot or a pseudo slot of the open immersive. Returns whether it acted.
-    fn vr_container_press(&mut self, o: &mut Open, slot: usize, c: usize) -> bool {
+    fn vr_container_press(
+        &mut self,
+        o: &mut Open,
+        slot: usize,
+        c: usize,
+        shift: bool,
+        close_now: &mut bool,
+    ) -> bool {
         // `setHeldImage`: with grab beacon a power's picture stays in the hand that chose it.
         if (710..=716).contains(&slot) && o.kind == Container::Beacon && grab_beacon() {
             set_beacon_held(Some((c, slot)));
@@ -4310,6 +4622,13 @@ impl Game<'_> {
             // `ImmersiveBag`: the next row of the inventory (wraps 0 -> 1 -> 2 -> 0).
             730 => {
                 o.page = (o.page + 1) % 3;
+                true
+            }
+            // Crafting Table `Clear` pseudo-slot.
+            750 => self.vr_clear_crafting_grid(),
+            // Station `Close` pseudo-slot.
+            751 => {
+                *close_now = true;
                 true
             }
             // `LecternMenu` buttons 1 (previous page) and 2 (next page).
@@ -4377,7 +4696,7 @@ impl Game<'_> {
                     false
                 }
             }
-            _ => self.vr_container_swap(o.kind, slot, c),
+            _ => self.vr_container_swap(o.kind, slot, c, shift),
         }
     }
 
@@ -4391,6 +4710,11 @@ impl Game<'_> {
         let mut out = Vec::new();
         let at = |id: usize| slots.iter().find(|x| x.id == id).map(|x| x.at);
         match open.kind {
+            Container::Crafting => {
+                if let Some(p) = at(750) {
+                    out.push(("Clear".into(), p));
+                }
+            }
             // `immersivemc.immersive.anvil.levels_needed`.
             Container::Anvil => {
                 let cost = self.station.as_ref().map_or(0, |s| s.anvil.cost);
@@ -4445,14 +4769,23 @@ impl Game<'_> {
             }
             _ => {}
         }
+        if let Some(p) = at(751) {
+            out.push(("X".into(), p));
+        }
         out
     }
 
-    /// `ChestHandler.swap` / `FurnaceHandler.swap` / `CraftingHandler.swap` as menu clicks: the
-    /// hand's stack and the slot's change places; one item goes into a crafting grid; a result
-    /// is taken out (shift-click).
-    fn vr_container_swap(&mut self, kind: Container, slot: usize, c: usize) -> bool {
+    /// `ChestHandler.swap` / `FurnaceHandler.swap` / `CraftingHandler.swap` as menu clicks:
+    /// - `750` clears crafting grid slots `100..=108` via `QuickMove`.
+    /// - `200` (Crafting/Bag output): `shift` quick-crafts all; otherwise crafts 1 result into
+    ///   `hand` or inventory (dropping only if completely full) with `self.carried` always `None`.
+    /// - `100..=108` / `100..=103`: `shift` places whole stack; otherwise places 1 item.
+    /// - Other slots: `shift` quick-moves; otherwise merges or swaps.
+    fn vr_container_swap(&mut self, kind: Container, slot: usize, c: usize, shift: bool) -> bool {
         use horizon_client::menu::Input;
+        if slot == 750 {
+            return self.vr_clear_crafting_grid();
+        }
         let (hand, button) = if c == 1
             && self.visor_two_handed()
             && self.visor_offhand_slot().is_none()
@@ -4489,19 +4822,123 @@ impl Game<'_> {
             return true;
         }
         let can_pickup = can_pickup_hand_slot(kind, hand);
+        if matches!(kind, Container::Crafting | Container::Bag) && slot == 200 {
+            if shift {
+                let screen = std::mem::replace(&mut self.screen, super::Screen::Inventory);
+                let ok = if self.remote.is_none() {
+                    let before = self.craft_result();
+                    self.click_inventory_slot(200, false, true);
+                    before.is_some()
+                } else {
+                    self.menu_ops(&[(Some(200), 0, Input::QuickMove)])
+                };
+                self.screen = screen;
+                return ok;
+            }
+            if self.remote.is_none() {
+                let screen = std::mem::replace(&mut self.screen, super::Screen::Inventory);
+                let before = self.craft_result();
+                if before.is_some() {
+                    self.click_inventory_slot(200, false, false);
+                    if let Some(mut crafted) = self.carried.take() {
+                        let mut deposited = false;
+                        if hand < 36 || hand == 504 {
+                            let max = horizon_client::menu::item_max_stack(
+                                self.res.items(),
+                                &crafted,
+                            );
+                            let target = self.slot_mut(hand);
+                            match target {
+                                None => {
+                                    *target = Some(crafted.clone());
+                                    crafted.count = 0;
+                                    deposited = true;
+                                }
+                                Some(existing)
+                                    if existing.same_item_same_components(&crafted)
+                                        && existing.count < max =>
+                                {
+                                    let move_n = crafted.count.min(max - existing.count);
+                                    existing.count += move_n;
+                                    crafted.count -= move_n;
+                                    deposited = move_n > 0;
+                                }
+                                _ => {}
+                            }
+                            if deposited {
+                                self.hand_stack_replaced(if hand == 504 {
+                                    super::shield::OFFHAND_SLOT
+                                } else {
+                                    hand
+                                });
+                                self.apply_equipment();
+                            }
+                        }
+                        if crafted.count > 0 {
+                            self.give_or_drop(crafted);
+                        }
+                    }
+                }
+                self.screen = screen;
+                return before.is_some();
+            }
+            let Some(result) = self.slot_view(200) else {
+                return false;
+            };
+            let max = horizon_client::menu::item_max_stack(self.res.items(), &result);
+            let fits = |cur: Option<horizon_client::items::ItemStack>| match cur {
+                None => true,
+                Some(cur) => {
+                    cur.same_item_same_components(&result)
+                        && cur.count.saturating_add(result.count) <= max
+                }
+            };
+            let dest = if can_pickup && fits(self.slot_view(hand)) {
+                Some(hand)
+            } else {
+                (0..36)
+                    .find(|&i| {
+                        self.slot_view(i).is_some_and(|cur| {
+                            cur.same_item_same_components(&result)
+                                && cur.count.saturating_add(result.count) <= max
+                        })
+                    })
+                    .or_else(|| (0..36).find(|&i| self.slot_view(i).is_none()))
+            };
+            let screen = std::mem::replace(&mut self.screen, super::Screen::Inventory);
+            let ok = match dest {
+                Some(d) => {
+                    let ok = self.menu_ops(&[
+                        (Some(200), 0, Input::Pickup),
+                        (Some(d), 0, Input::Pickup),
+                    ]);
+                    if self.carried.is_some()
+                        && let Some(empty) = (0..36).find(|&i| self.slot_view(i).is_none())
+                    {
+                        self.menu_ops(&[(Some(empty), 0, Input::Pickup)]);
+                    }
+                    ok
+                }
+                None => self.menu_ops(&[(Some(200), 0, Input::QuickMove)]),
+            };
+            self.screen = screen;
+            return ok;
+        }
         let ops: Vec<(Option<usize>, i32, Input)> = match (kind, slot) {
-            (Container::Crafting, 200) | (Container::Furnace, 302) | (_, 650) => {
+            (Container::Furnace, 302) | (_, 650) => {
                 vec![(Some(slot), 0, Input::QuickMove)]
             }
             (Container::Crafting, 100..=108) | (Container::Bag, 100..=103)
                 if held && can_pickup =>
             {
+                let place_btn = if shift { 0 } else { 1 };
                 vec![
                     (Some(hand), 0, Input::Pickup),
-                    (Some(slot), 1, Input::Pickup),
+                    (Some(slot), place_btn, Input::Pickup),
                     (Some(hand), 0, Input::Pickup),
                 ]
             }
+            _ if shift => vec![(Some(slot), 0, Input::QuickMove)],
             // `SwapUtil.handleSwap` merges the same item into the slot: pick up, drop all on the
             // slot (it stacks), put the rest back.
             _ if held
@@ -4690,7 +5127,11 @@ impl Game<'_> {
         }
         let im = im_settings();
         let hands = data.map(|d| [im_ctrl_pos(&d, 0), im_ctrl_pos(&d, 1)]);
-        let looked_main = if hands.is_none() || im.right_click_vr {
+        let looked_main = if hands.is_none()
+            || (im.right_click_vr
+                && !self.vr_gui_owns_hand(0)
+                && !self.vr_hotbar_wheel_open(0))
+        {
             self.vr_hand_slot(0, &slots)
         } else {
             None
@@ -4892,6 +5333,30 @@ impl Game<'_> {
             }
         };
         for (slot, &hover) in slots.iter().zip(hovered) {
+            if matches!(slot.id, 750 | 751) && slot.hit > 0.0 {
+                let r = slot.hit / 2.0;
+                let basis = slot.axes.unwrap_or(WORLD_AXES);
+                let fill = match (slot.id, hover) {
+                    (750, false) => 0x44FF_AA22,
+                    (750, true) => 0x88FF_BB33,
+                    (_, false) => 0x44EE_4444,
+                    (_, true) => 0x88FF_5555,
+                };
+                cube(slot.at, basis, [r; 3], fill);
+                if hover {
+                    let t = 0.004;
+                    for i in 0..3 {
+                        for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                            let (u, v) = ((i + 1) % 3, (i + 2) % 3);
+                            let p = add(add(slot.at, basis[u], a * r), basis[v], b * r);
+                            let mut half = [t; 3];
+                            half[i] = r + t;
+                            cube(p, basis, half, selected);
+                        }
+                    }
+                }
+                continue;
+            }
             // Only where an item can go and none is.
             if !slot.input || slot.hit <= 0.0 || self.slot_view(slot.id).is_some() {
                 continue;
@@ -5446,5 +5911,70 @@ mod tests {
         assert!(std::ptr::eq(bucket_bag_model(false), bucket_bag_model(false)));
         assert!(std::ptr::eq(bucket_bag_model(true), bucket_bag_model(true)));
         assert!(std::ptr::eq(bag_table_model(), bag_table_model()));
+    }
+
+    #[test]
+    fn empty_output_slot_hit_is_gated_to_zero() {
+        assert_eq!(output_slot_hit(false, 0.26), 0.0);
+        assert_eq!(output_slot_hit(true, 0.26), 0.26);
+        assert_eq!(output_slot_hit(false, f64::from(FURNACE) / 1.5), 0.0);
+        let empty = Slot {
+            id: 200,
+            at: [0.0, 1.42, 0.0],
+            hit: output_slot_hit(false, 0.26),
+            size: CRAFTING * 2.4,
+            look: Look::Spin,
+            input: false,
+            axes: None,
+        };
+        assert!(!empty.contains_point([0.0, 1.42, 0.0]));
+        assert_eq!(empty.ray_hit([0.0, 2.0, 0.0], [0.0, -1.0, 0.0], 5.0), None);
+    }
+
+    #[test]
+    fn crafting_clear_emitted_only_when_inputs_occupied() {
+        assert!(!should_emit_crafting_clear(false));
+        assert!(should_emit_crafting_clear(true));
+    }
+
+    #[test]
+    fn release_neutral_guards_hold_until_button_release() {
+        use horizon_hooks::vr::VrCapturedButtons;
+        let btn = |trigger: f32, secondary: bool, grip: f32| headset::HandButtons {
+            trigger,
+            grip,
+            primary: false,
+            secondary,
+            stick_click: false,
+        };
+        let mut g = ReleaseGuards::default();
+        // Sweeping over a slot with buttons released never arms guards.
+        let mut cap = [VrCapturedButtons::default(); 2];
+        cap[0].trigger = true;
+        cap[0].secondary = true;
+        g.update(&mut cap, [btn(0.0, false, 0.0), btn(0.0, false, 0.0)]);
+        assert!(!g.any_armed());
+
+        // Pressing RT, B, Grip on main and LT on off arms all respective guards.
+        let mut cap = [VrCapturedButtons::default(); 2];
+        cap[0].trigger = true;
+        cap[0].secondary = true;
+        cap[0].grip = true;
+        cap[1].trigger = true;
+        g.update(&mut cap, [btn(0.8, true, 0.9), btn(0.7, false, 0.0)]);
+        assert!(g.any_armed());
+
+        // After leaving the slot/closing station (empty raw cap), guards keep capturing above thresholds.
+        let mut cap = [VrCapturedButtons::default(); 2];
+        g.update(&mut cap, [btn(0.20, true, 0.35), btn(0.16, false, 0.0)]);
+        assert!(cap[0].trigger && cap[0].secondary && cap[0].grip && cap[0].suppress_hotbar_wheel);
+        assert!(cap[1].trigger);
+
+        // Releasing below thresholds clears every guard cleanly.
+        let mut cap = [VrCapturedButtons::default(); 2];
+        g.update(&mut cap, [btn(0.15, false, 0.30), btn(0.10, false, 0.0)]);
+        assert!(!g.any_armed());
+        assert!(!cap[0].trigger && !cap[0].secondary && !cap[0].grip && !cap[0].suppress_hotbar_wheel);
+        assert!(!cap[1].trigger);
     }
 }

@@ -686,7 +686,12 @@ impl Game<'_> {
             return Ok(());
         }
         // ImmersiveMC (`vr_immersive`): a slot or a supported block may take the use.
-        if self.vr_immersive_use_hook()? {
+        let acting_hand = if self.headset_off_acts() {
+            Hand::Off
+        } else {
+            Hand::Main
+        };
+        if self.vr_immersive_use_hook(acting_hand)? {
             return Ok(());
         }
         let before = [

@@ -285,8 +285,12 @@ pub(crate) enum Reach {
     None,
 }
 
+pub(crate) const CONFIG_VERSION: u32 = 2;
+
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) struct ImSettings {
+    /// Settings schema version stored in `immersivemc.txt` (`immersivemc.configVersion`).
+    pub config_version: u32,
     /// Whether the ImmersiveMC page and immersives are exposed (always true by default on Quest).
     pub installed: bool,
     /// Master ImmersiveMC toggle.
@@ -361,6 +365,7 @@ const CLASSIC_GRAB: u32 = 0x0000_ffff;
 impl Default for ImSettings {
     fn default() -> Self {
         ImSettings {
+            config_version: CONFIG_VERSION,
             installed: true,
             enabled: true,
             on: default_switches(),
@@ -372,8 +377,8 @@ impl Default for ImSettings {
             guide: Guide::Cube,
             guide_size: 1.0,
             guide_selected_size: 1.0,
-            crouch: Crouch::SwapAll,
-            disable_vanilla: false,
+            crouch: Crouch::Bypass,
+            disable_vanilla: true,
             reach: Reach::BehindBack,
             swap_bag_hand: false,
             bag_trigger: true,
@@ -387,10 +392,10 @@ impl Default for ImSettings {
             custom: [vec![GRAY.0], vec![GRAY.1], vec![GRAY_GRAB]],
             center_brewing: false,
             center_furnace: false,
-            right_click_chest: false,
+            right_click_chest: true,
             spin_outputs: true,
             pet_any: false,
-            right_click_vr: false,
+            right_click_vr: true,
             no_step_up: true,
             compat_3d: false,
             grab_beacon: true,
@@ -526,6 +531,26 @@ fn change(f: impl FnOnce(&mut ImSettings)) {
     sync_atomics(s);
 }
 
+/// Tracks order-independent `configVersion` migration during `Store::load`: files missing
+/// `configVersion` (or `< 2`) auto-migrate the four Quest 3 ergonomics defaults while keeping
+/// explicit user overrides intact for `configVersion >= 2`.
+#[derive(Default)]
+struct MigrationState {
+    file_version: u32,
+    disable_vanilla: Option<bool>,
+    right_click_vr: Option<bool>,
+    right_click_chest: Option<bool>,
+    crouch: Option<Crouch>,
+}
+
+static MIGRATION: Mutex<MigrationState> = Mutex::new(MigrationState {
+    file_version: 0,
+    disable_vanilla: None,
+    right_click_vr: None,
+    right_click_chest: None,
+    crouch: None,
+});
+
 const FILE: &str = "immersivemc.txt";
 const PREFIX: &str = "immersivemc.";
 
@@ -540,12 +565,34 @@ impl Store for Lines {
         key.starts_with(PREFIX)
     }
     fn defaults(&self) {
+        *MIGRATION.lock().unwrap_or_else(|e| e.into_inner()) = MigrationState::default();
         change(|s| *s = ImSettings::default());
     }
     fn load(&self, key: &str, value: &str) {
         let key = &key[PREFIX.len()..];
         let b = value.parse::<bool>().ok();
         change(|s| match key {
+            "configVersion" => {
+                if let Ok(v) = value.parse::<u32>() {
+                    let mut mig = MIGRATION.lock().unwrap_or_else(|e| e.into_inner());
+                    mig.file_version = v;
+                    if v >= CONFIG_VERSION {
+                        s.config_version = v;
+                        if let Some(dv) = mig.disable_vanilla {
+                            s.disable_vanilla = dv;
+                        }
+                        if let Some(rv) = mig.right_click_vr {
+                            s.right_click_vr = rv;
+                        }
+                        if let Some(rc) = mig.right_click_chest {
+                            s.right_click_chest = rc;
+                        }
+                        if let Some(cr) = mig.crouch {
+                            s.crouch = cr;
+                        }
+                    }
+                }
+            }
             "installed" => s.installed = b.unwrap_or(s.installed),
             "enabled" => s.enabled = b.unwrap_or(s.enabled),
             "disableImmersiveMCOutsideVR" => s.vr_only = b.unwrap_or(s.vr_only),
@@ -618,11 +665,25 @@ impl Store for Lines {
             }
             "autoCenterBrewingStandImmersive" => s.center_brewing = b.unwrap_or(s.center_brewing),
             "autoCenterFurnaceImmersive" => s.center_furnace = b.unwrap_or(s.center_furnace),
-            "rightClickChestInteractions" => s.right_click_chest = b.unwrap_or(s.right_click_chest),
+            "rightClickChestInteractions" => {
+                if let Some(v) = b {
+                    let mut mig = MIGRATION.lock().unwrap_or_else(|e| e.into_inner());
+                    mig.right_click_chest = Some(v);
+                    if mig.file_version >= CONFIG_VERSION {
+                        s.right_click_chest = v;
+                    }
+                }
+            }
             "spinSomeImmersiveOutputs" => s.spin_outputs = b.unwrap_or(s.spin_outputs),
             "allowPettingAnythingLiving" => s.pet_any = b.unwrap_or(s.pet_any),
             "rightClickImmersiveInteractionsInVR" => {
-                s.right_click_vr = b.unwrap_or(s.right_click_vr)
+                if let Some(v) = b {
+                    let mut mig = MIGRATION.lock().unwrap_or_else(|e| e.into_inner());
+                    mig.right_click_vr = Some(v);
+                    if mig.file_version >= CONFIG_VERSION {
+                        s.right_click_vr = v;
+                    }
+                }
             }
             "dontAutoStepOnImmersiveBlocksInVR" => s.no_step_up = b.unwrap_or(s.no_step_up),
             "compatFor3dResourcePacks" => s.compat_3d = b.unwrap_or(s.compat_3d),
@@ -649,10 +710,15 @@ impl Store for Lines {
                 }
             }
             "crouchMode" => {
-                s.crouch = match value {
+                let parsed = match value {
                     "BYPASS_IMMERSIVE" => Crouch::Bypass,
                     "NONE" => Crouch::None,
                     _ => Crouch::SwapAll,
+                };
+                let mut mig = MIGRATION.lock().unwrap_or_else(|e| e.into_inner());
+                mig.crouch = Some(parsed);
+                if mig.file_version >= CONFIG_VERSION {
+                    s.crouch = parsed;
                 }
             }
             "reachBehindBagMode" => {
@@ -664,7 +730,13 @@ impl Store for Lines {
                 }
             }
             "disableVanillaInteractionsForSupportedImmersives" => {
-                s.disable_vanilla = b.unwrap_or(s.disable_vanilla)
+                if let Some(v) = b {
+                    let mut mig = MIGRATION.lock().unwrap_or_else(|e| e.into_inner());
+                    mig.disable_vanilla = Some(v);
+                    if mig.file_version >= CONFIG_VERSION {
+                        s.disable_vanilla = v;
+                    }
+                }
             }
             "swapBagHand" => s.swap_bag_hand = b.unwrap_or(s.swap_bag_hand),
             "requireTriggerForBagOpen" => s.bag_trigger = b.unwrap_or(s.bag_trigger),
@@ -680,6 +752,7 @@ impl Store for Lines {
         let s = im_settings();
         let b = |v: bool| if v { "true" } else { "false" };
         let key = |k: &str| format!("{PREFIX}{k}");
+        line(&key("configVersion"), &s.config_version.to_string());
         line(&key("installed"), b(s.installed));
         line(&key("enabled"), b(s.enabled));
         for (i, (_, k, _)) in SWITCHES.iter().enumerate() {
@@ -1355,12 +1428,80 @@ mod tests {
     #[test]
     fn defaults_enable_world_immersives_and_disable_bag_for_coexistence() {
         let s = ImSettings::default();
+        assert_eq!(s.config_version, CONFIG_VERSION);
         assert!(s.installed && s.enabled && s.vr_only);
+        assert!(s.disable_vanilla && s.right_click_vr && s.right_click_chest);
+        assert_eq!(s.crouch, Crouch::Bypass);
         assert!(s.on(Im::Chest) && s.on(Im::Crafting) && s.on(Im::Furnace) && s.on(Im::Throw));
         assert!(!s.on(Im::Bag));
         assert_eq!(s.reach, Reach::BehindBack);
         assert_eq!(DEFAULT_SWITCH_MASK & (1u32 << (Im::Bag as u32)), 0);
         assert_ne!(DEFAULT_SWITCH_MASK & (1u32 << (Im::Chest as u32)), 0);
+    }
+
+    #[test]
+    fn migrates_legacy_config_without_version_and_preserves_v2_overrides() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        // No configVersion -> auto-migrate all 4 Quest 3 ergonomics defaults.
+        STORE.defaults();
+        STORE.load(
+            "immersivemc.disableVanillaInteractionsForSupportedImmersives",
+            "false",
+        );
+        STORE.load("immersivemc.rightClickImmersiveInteractionsInVR", "false");
+        STORE.load("immersivemc.rightClickChestInteractions", "false");
+        STORE.load("immersivemc.crouchMode", "SWAP_ALL");
+        let s = im_settings();
+        assert_eq!(s.config_version, 2);
+        assert!(s.disable_vanilla && s.right_click_vr && s.right_click_chest);
+        assert_eq!(s.crouch, Crouch::Bypass);
+        let mut lines = Vec::new();
+        STORE.save(&mut |k, v| lines.push((k.to_string(), v.to_string())));
+        assert_eq!(lines[0], ("immersivemc.configVersion".into(), "2".into()));
+
+        // configVersion:1 (after keys) -> still migrates to v2 defaults.
+        STORE.defaults();
+        STORE.load(
+            "immersivemc.disableVanillaInteractionsForSupportedImmersives",
+            "false",
+        );
+        STORE.load("immersivemc.crouchMode", "NONE");
+        STORE.load("immersivemc.configVersion", "1");
+        let s = im_settings();
+        assert_eq!(s.config_version, 2);
+        assert!(s.disable_vanilla && s.right_click_vr && s.right_click_chest);
+        assert_eq!(s.crouch, Crouch::Bypass);
+
+        // configVersion:2 before keys -> preserves explicit user choices.
+        STORE.defaults();
+        STORE.load("immersivemc.configVersion", "2");
+        STORE.load(
+            "immersivemc.disableVanillaInteractionsForSupportedImmersives",
+            "false",
+        );
+        STORE.load("immersivemc.rightClickImmersiveInteractionsInVR", "false");
+        STORE.load("immersivemc.rightClickChestInteractions", "false");
+        STORE.load("immersivemc.crouchMode", "SWAP_ALL");
+        let s = im_settings();
+        assert_eq!(s.config_version, 2);
+        assert!(!s.disable_vanilla && !s.right_click_vr && !s.right_click_chest);
+        assert_eq!(s.crouch, Crouch::SwapAll);
+
+        // configVersion:2 after keys -> order-independent preservation.
+        STORE.defaults();
+        STORE.load(
+            "immersivemc.disableVanillaInteractionsForSupportedImmersives",
+            "false",
+        );
+        STORE.load("immersivemc.rightClickImmersiveInteractionsInVR", "false");
+        STORE.load("immersivemc.rightClickChestInteractions", "false");
+        STORE.load("immersivemc.crouchMode", "NONE");
+        STORE.load("immersivemc.configVersion", "2");
+        let s = im_settings();
+        assert_eq!(s.config_version, 2);
+        assert!(!s.disable_vanilla && !s.right_click_vr && !s.right_click_chest);
+        assert_eq!(s.crouch, Crouch::None);
+        STORE.defaults();
     }
 
     #[test]

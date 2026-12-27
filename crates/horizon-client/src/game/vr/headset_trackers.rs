@@ -250,6 +250,8 @@ impl Game<'_> {
         });
         self.pad.headset.trackers.touching = touching;
         let buttons = headset::hand_buttons();
+        let hook_captured = headset::captured_buttons();
+        let im_touch = super::vr_immersive::vr_immersive_touch();
         for (i, touched) in touching.into_iter().enumerate() {
             let pressed = buttons[i].trigger > 0.5;
             let click = pressed && !self.pad.headset.trackers.triggers[i];
@@ -257,7 +259,12 @@ impl Game<'_> {
             let Some(hit) = touched else {
                 continue;
             };
-            if !click || self.pad.headset.trackers.holding.is_some() {
+            if !click
+                || self.pad.headset.trackers.holding.is_some()
+                || hook_captured[i].trigger
+                || hook_captured[i].suppress_touch
+                || im_touch[i]
+            {
                 continue;
             }
             // The use goes to the touched block for the next tick or two.
